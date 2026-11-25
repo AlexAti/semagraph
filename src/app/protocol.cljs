@@ -70,10 +70,8 @@
 (def default-level 3)
 
 (def hold-ms
-  "How long each frame stays on screen: start, min and max. The sender
-  shortens it while frames get read on their first showing and lengthens it
-  when they don't."
-  {:start 200 :min 60 :max 1500})
+  "How long each frame stays on screen: start, min and max (see `adapt-hold`)."
+  {:start 100 :min 60 :max 1500})
 
 (defn stall-ms
   "No progress for this long means drop one level: a few round trips."
@@ -286,7 +284,6 @@
 (defn- show [s i seq now]
   (-> s
       (assoc-in [:slots i] {:seq seq :since now})
-      (update :win-shown inc)
       (update-in [:inflight seq] (fn [f] (-> f
                                              (update :shows inc)
                                              (assoc :last-shown now)
@@ -353,10 +350,9 @@
     :auto? auto?
     :hold hold
     :srtt 1000         ; smoothed ack round-trip time (ms), pessimistic start
-    :first-ok 0.5      ; share of acked frames read on their first showing
-    :win-shown 0       ; per-second counters for hold adaptation
-    :win-acked 0
-    :win-once 0
+    :hold-dir -1       ; perturb-and-observe state for adapt-hold
+    :win-bytes 0
+    :last-goodput 0
     :next-seq 1
     :next-offset 0
     :pending []
@@ -365,7 +361,8 @@
     :acked-bytes 0
     :acked-any? false
     :streak 0
-    :failures {}       ; level -> times it stalled
+    :failures {}       ; level -> times it failed
+    :retry-at {}       ; level -> earliest time to probe it again
     :started-at now
     :last-progress now
     :last-hold-change now
@@ -390,14 +387,15 @@
           (schedule now)))))
 
 (defn streak-to-climb
-  "Frames read on their first showing needed in a row before probing the next
-  level: one screenful, doubled for every time the next level has already
-  failed (backoff, so the sender doesn't keep bouncing against a level the
-  camera can't read)."
+  "Frames read on their first showing needed in a row before probing the next level."
   [s]
-  (let [tiles (:tiles (level-config (:level s)))
-        fails (get-in s [:failures (inc (:level s))] 0)]
-    (* (max 2 tiles) (js/Math.pow 2 (min fails 6)))))
+  (max 2 (:tiles (level-config (:level s)))))
+
+(defn- fail
+  "Records a failure of `level`: it may not be probed again for 2 s, doubling per failure."
+  [s level now]
+  (let [s (update-in s [:failures level] (fnil inc 0))]
+    (assoc-in s [:retry-at level] (+ now (* 2000 (js/Math.pow 2 (dec (get-in s [:failures level]))))))))
 
 (defn probe-ms
   "How long a level probe may go without a single frame of the new level
@@ -427,8 +425,7 @@
                     (update :slots (fn [sl] (mapv #(when-not (newly-set (:seq %)) %) sl)))
                     (update :acked-bytes + bytes)
                     (assoc :last-progress now :acked-any? true :srtt srtt)
-                    (update :win-acked + (count frames))
-                    (update :win-once + (count once))
+                    (update :win-bytes + bytes)
                     (update :streak #(if (= (count once) (count frames)) (+ % (count newly)) 0)))
               s (update s :samples push-sample now (:acked-bytes s))
               ;; a probe succeeds as soon as a frame cut at the new level is acked
@@ -438,7 +435,8 @@
               s (if (and (:auto? s)
                          (not (:probe s))
                          (< (:level s) (dec (count ladder)))
-                         (>= (:streak s) (streak-to-climb s)))
+                         (>= (:streak s) (streak-to-climb s))
+                         (>= now (get-in s [:retry-at (inc (:level s))] 0)))
                   (-> s
                       (assoc :probe {:level (inc (:level s)) :from (:level s) :since now})
                       (sender-set-level (inc (:level s)) now))
@@ -447,28 +445,16 @@
           (cond-> s
             (finished? s) (assoc :done? true :finished-at now)))))))
 
-(defn- adapt-hold
-  "Once a second, from that second's evidence: shorten the hold while most
-  acked frames were read on their first showing, lengthen it when they
-  weren't, or when frames were shown and nothing at all was acked."
-  [s now]
-  (if (or (< (- now (:last-hold-change s)) 1000) (not (:acked-any? s)))
+(defn adapt-hold
+  "Perturb and observe, once a second: keep nudging the hold the same way while
+  goodput (bytes acked in the last second) doesn't drop, reverse when it does."
+  [{:keys [hold hold-dir win-bytes last-goodput] :as s} now]
+  (if (or (not (:auto? s)) (< (- now (:last-hold-change s)) 1000))
     s
-    (let [{:keys [min max]} hold-ms
-          {:keys [win-shown win-acked win-once]} s
-          ok (when (pos? win-acked) (/ win-once win-acked))
-          factor (cond
-                   (not (:auto? s)) 1
-                   (and (nil? ok) (pos? win-shown)) 1.3
-                   (nil? ok) 1
-                   (> ok 0.85) 0.85
-                   (< ok 0.5) 1.3
-                   :else 1)]
-      (assoc s
-             :hold (js/Math.round (cljs.core/max min (cljs.core/min max (* factor (:hold s)))))
-             :first-ok (or ok (:first-ok s))
-             :win-shown 0 :win-acked 0 :win-once 0
-             :last-hold-change now))))
+    (let [dir (if (< win-bytes last-goodput) (- hold-dir) hold-dir)]
+      (assoc s :hold (-> hold (* (if (pos? dir) 1.25 0.8)) js/Math.round
+                         (max (:min hold-ms)) (min (:max hold-ms)))
+               :hold-dir dir :last-goodput win-bytes :win-bytes 0 :last-hold-change now))))
 
 (defn sender-tick
   "Called often (every few tens of ms): turns the carousel, adapts the hold
@@ -482,7 +468,7 @@
               ;; failed probe: back off right away, don't wait for a stall
               (-> s
                   (dissoc :probe)
-                  (update-in [:failures (:level probe)] (fnil inc 0))
+                  (fail (:level probe) now)
                   (sender-set-level (:from probe) now)
                   (assoc :last-progress now))
               s)
@@ -491,7 +477,7 @@
                      (> (- now (:last-progress s)) (stall-ms s))
                      (pos? (:level s)))
               (-> s
-                  (update-in [:failures (:level s)] (fnil inc 0))
+                  (fail (:level s) now)
                   (sender-set-level (dec (:level s)) now)
                   (assoc :last-progress now))
               s)]

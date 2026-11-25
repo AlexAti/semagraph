@@ -120,7 +120,7 @@
              " · next-seq " (:next-seq sender)
              " · in flight " (count (:inflight sender))
              " · hold " (:hold sender) " ms · srtt " (js/Math.round (:srtt sender))
-             " ms · first-read " (.toFixed (:first-ok sender) 2)
+             " ms"
              " · slots " (pr-str (mapv :seq (:slots sender)))
              " · pending " (count (:pending sender))
              " · streak " (:streak sender))])

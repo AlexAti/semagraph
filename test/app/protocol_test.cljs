@@ -174,16 +174,23 @@
 
 (deftest stall-backoff
   (let [data (random-bytes 50000 1)
-        s (p/new-sender {:tid 1 :meta (meta-for data) :data data :now 0 :level 4})
-        base (p/streak-to-climb s)
-        ;; get one ack so the sender knows a receiver exists, then stall
-        s (p/sender-ack s {:type :ack :tid 1 :next 1 :bitmap 0} 10)
-        s (p/sender-tick s (+ 20 (p/stall-ms s)))]
+        s (-> (p/new-sender {:tid 1 :meta (meta-for data) :data data :now 0 :level 4})
+              (p/sender-ack {:type :ack :tid 1 :next 1} 10)) ; a receiver exists
+        t (+ 20 (p/stall-ms s))
+        s (p/sender-tick s t)]
     (is (= 3 (:level s)) "stalled level 4 → dropped to 3")
     (is (= {4 1} (:failures s)))
-    (is (= (* 2 (max 2 (:tiles (p/level-config 3)))) (p/streak-to-climb s))
-        "climbing back to 4 needs a doubled streak")
-    (is (pos? base))))
+    (is (= (+ t 2000) (get-in s [:retry-at 4])) "level 4 is off limits for 2 s")))
+
+(deftest hold-perturb-and-observe
+  (let [s {:auto? true :hold 100 :hold-dir -1 :win-bytes 0 :last-goodput 0 :last-hold-change 0}
+        step #(p/adapt-hold (assoc s :win-bytes %1 :last-goodput %2) 1000)]
+    (is (= s (p/adapt-hold s 999)) "at most once a second")
+    (is (= [80 -1] ((juxt :hold :hold-dir) (step 1500 1000))) "goodput up: keep going")
+    (is (= [125 1] ((juxt :hold :hold-dir) (step 500 1000))) "goodput down: reverse")
+    (is (= 60 (:hold (p/adapt-hold (assoc s :hold 60) 1000))) "clamped to the minimum")
+    (is (= 0 (:win-bytes (step 1500 1000))) "window restarts")
+    (is (= 100 (:hold (p/adapt-hold (assoc s :auto? false) 1000))) "manual mode keeps it")))
 
 (deftest carousel
   (let [data (random-bytes 2000 4)
@@ -227,4 +234,11 @@
         (is (:probe probing))
         (is (= (dec level) (:level failed)))
         (is (= 1 (get-in failed [:failures level])))
-        (is (nil? (:probe failed)))))))
+        (is (nil? (:probe failed)))
+        (testing "and it is not probed again until its retry time"
+          (let [once #(set (keep (fn [[k v]] (when (= 1 (:shows v)) k)) (:inflight %)))
+                ack #(p/sender-ack (assoc %1 :streak 1000)
+                                   (p/decode-frame (p/encode-ack 1 0 (once %1))) %2)
+                t (get-in failed [:retry-at level])]
+            (is (nil? (:probe (ack failed (dec t)))))
+            (is (:probe (ack failed t)))))))))
