@@ -1,10 +1,22 @@
-{:source-paths ["src"]
- :dependencies [[reagent "1.1.1"]]
- :dev-http {8080 "docs/"}
- :builds {:app {:output-dir "docs/"
-                :asset-path "."
-                :build-hooks [(shadow.html/copy-file "public/index.html" "docs/index.html")
-                              (shadow.html/copy-file "public/main.css" "docs/main.css")]
-                :target :browser
-                :modules {:main {:init-fn app.main/main!}}
-                :devtools {:after-load app.main/reload!}}}}
+{:source-paths ["src" "test"]
+
+ :dependencies [[reagent "2.0.1"]]
+
+ ;; Dev server: static shell from public/, compiled JS from target/dev,
+ ;; and the zxing wasm binary straight from node_modules (no copy needed).
+ :dev-http {8080 {:roots ["public" "target/dev" "node_modules/zxing-wasm/dist/reader"]}}
+
+ :builds
+ {:app {:target :browser
+        :output-dir "target/dev/js"
+        :asset-path "js"
+        :modules {:main {:init-fn app.main/main!}}
+        :devtools {:after-load app.main/reload!
+                   :before-load app.main/stop!}
+        ;; `npm run release` copies public/ and the wasm next to this.
+        :release {:output-dir "docs/js"}}
+
+  :test {:target :node-test
+         :output-to "target/test.js"
+         :ns-regexp "-test$"
+         :autorun false}}}

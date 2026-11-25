@@ -1,8 +1,18 @@
 {
+  "name": "semagraph",
+  "private": true,
+  "scripts": {
+    "dev": "shadow-cljs watch app test",
+    "test": "shadow-cljs compile test && node target/test.js",
+    "release": "rm -rf docs && shadow-cljs release app && cp public/* docs/ && cp node_modules/zxing-wasm/dist/reader/zxing_reader.wasm docs/ && touch docs/.nojekyll"
+  },
   "dependencies": {
-    "@zxing/library": "^0.19.1",
-    "qrcode": "^1.5.1",
-    "react": "^18.2.0",
-    "react-dom": "^18.2.0"
+    "qrcode": "^1.5.4",
+    "react": "^19.3.1",
+    "react-dom": "^19.3.1",
+    "zxing-wasm": "^3.1.8"
+  },
+  "devDependencies": {
+    "shadow-cljs": "^3.5.14"
   }
 }
