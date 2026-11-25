@@ -14,13 +14,17 @@
 (def loopback?
   "`?loopback` in the URL: two nodes in one page, each one reading the other's
   canvas instead of a camera. For demos and testing without two laptops.
-  `?loopback=hard` degrades the copied image (small, blurry, low contrast)
-  to roughly mimic a webcam looking at a screen."
+  `?loopback=cam` fakes a webcam: 30 fps, 150 ms latency, 960 px, soft,
+  and captures that blend two consecutive screen states.
+  `?loopback=hard` is a worse one: 640 px, blurry, washed out."
   (.has params "loopback"))
 
 (def grab-opts
-  (if (= "hard" (.get params "loopback"))
-    {:max-width 640 :filter "blur(1.2px) contrast(0.7) brightness(1.1)"}
+  (case (.get params "loopback")
+    "cam" {:max-width 960 :fps 30 :latency-ms 150 :blend? true
+           :filter "blur(0.8px) contrast(0.85)"}
+    "hard" {:max-width 640 :fps 30 :latency-ms 150 :blend? true
+            :filter "blur(1.2px) contrast(0.7) brightness(1.1)"}
     {}))
 
 (defonce app (r/atom {:cameras []
@@ -176,10 +180,15 @@
   (reset! root (rdc/create-root (js/document.getElementById "app")))
   (rdc/render @root [app-view])
   (js/window.addEventListener "keydown" on-key)
-  (reset! ticker (js/setInterval #(doseq [n (nodes)] (node/tick! n)) 250)))
+  (reset! ticker (js/setInterval #(doseq [n (nodes)] (node/tick! n)) 20)))
 
 (defn main! []
   (qr/init! {:wasm-url "zxing_reader.wasm"})
   (when loopback?
     (doseq [n (nodes)] (swap! n assoc :auto-download? false)))
+  ;; ?level=N&hold=MS pins the sender (for benchmarking); otherwise it adapts
+  (when-let [level (some-> (.get params "level") js/parseInt)]
+    (doseq [n (nodes)]
+      (swap! n assoc :sender-opts (cond-> {:level level :auto? false}
+                                    (.get params "hold") (assoc :hold (js/parseInt (.get params "hold")))))))
   (reload!))
