@@ -1,11 +1,139 @@
-#dropzone
-{
-	font-weight: bold;
-	text-align: center;
-	padding: 1em 0;
-	margin: 1em 0;
-	color: #555;
-	border: 2px dashed #555;
-	border-radius: 7px;
-	cursor: default;
+:root {
+  --bg: #0b0d10;
+  --panel: #14181d;
+  --line: #262c33;
+  --text: #e8eaed;
+  --muted: #8a939d;
+  --accent: #5ee6c8;
+  --error: #ff6b6b;
+  --radius: 10px;
+  color-scheme: dark;
 }
+
+* { box-sizing: border-box; }
+
+html, body, #app { height: 100%; margin: 0; }
+
+body {
+  background: var(--bg);
+  color: var(--text);
+  font: 15px/1.4 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+}
+
+a { color: var(--accent); text-decoration: none; }
+a:hover { text-decoration: underline; }
+
+.app { display: flex; flex-direction: column; height: 100%; }
+
+header {
+  display: flex; align-items: baseline; gap: 1em;
+  padding: .6em 1em;
+  border-bottom: 1px solid var(--line);
+}
+.logo { font-weight: 700; letter-spacing: .08em; text-transform: uppercase; }
+.tagline { font-size: .85em; }
+
+main { flex: 1; display: flex; min-height: 0; position: relative; }
+main.pair { gap: 1px; background: var(--line); }
+
+.node {
+  flex: 1; min-width: 0;
+  display: flex; flex-direction: column;
+  background: var(--bg);
+  position: relative;
+}
+.node.dragging .stage { outline: 3px dashed var(--accent); outline-offset: -12px; }
+.node-title {
+  position: absolute; top: .5em; left: .8em; z-index: 2;
+  font-weight: 700; color: var(--muted);
+}
+
+.stage { flex: 1; position: relative; min-height: 0; overflow: hidden; }
+
+canvas.codes {
+  position: absolute; inset: 0;
+  width: 100%; height: 100%;
+  background: #fff;
+}
+canvas.codes.empty { visibility: hidden; }
+
+.dropzone {
+  position: absolute; inset: 1.5em;
+  display: flex; flex-direction: column; align-items: center; justify-content: center;
+  gap: .4em;
+  border: 2px dashed var(--line); border-radius: var(--radius);
+  text-align: center;
+  pointer-events: none;
+}
+.dropzone .big { font-size: 1.8em; font-weight: 600; }
+.dropzone.done { border: none; background: rgba(11, 13, 16, .85); color: var(--accent); }
+
+footer {
+  padding: .7em 1em;
+  border-top: 1px solid var(--line);
+  background: var(--panel);
+  display: flex; flex-direction: column; gap: .5em;
+}
+.row { display: flex; align-items: center; gap: .6em; flex-wrap: wrap; }
+.spacer { flex: 1; }
+.muted { color: var(--muted); }
+.ok { color: var(--accent); }
+.error { color: var(--error); }
+.hint { color: var(--muted); font-size: .9em; }
+.mono { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: .85em; }
+
+.progress { height: 4px; background: var(--line); border-radius: 2px; overflow: hidden; }
+.progress .bar { height: 100%; background: var(--accent); transition: width .2s; }
+
+button, .button {
+  font: inherit; color: var(--text);
+  background: transparent;
+  border: 1px solid var(--line); border-radius: 6px;
+  padding: .35em .9em;
+  cursor: pointer;
+  display: inline-block;
+}
+button:hover, .button:hover { border-color: var(--muted); text-decoration: none; }
+button:disabled { opacity: .35; cursor: default; }
+.button.primary { background: var(--accent); border-color: var(--accent); color: #062b23; font-weight: 600; }
+button.small { padding: .1em .55em; }
+
+.level { display: flex; align-items: center; gap: .4em; }
+.level .auto { color: var(--muted); font-size: .9em; }
+
+select {
+  font: inherit; color: var(--text); background: var(--panel);
+  border: 1px solid var(--line); border-radius: 6px; padding: .2em;
+  max-width: 100%;
+}
+
+.camera {
+  width: 220px; flex: none;
+  padding: .8em;
+  border-left: 1px solid var(--line);
+  background: var(--panel);
+  display: flex; flex-direction: column; gap: .5em;
+}
+.camera .label { font-size: .8em; color: var(--muted); text-transform: uppercase; letter-spacing: .06em; }
+.camera video {
+  width: 100%; border-radius: var(--radius);
+  border: 1px solid var(--line); background: #000;
+  transform: scaleX(-1); /* mirror, like a selfie view */
+}
+.camera .error { font-size: .85em; }
+
+@media (max-width: 700px) {
+  main { flex-direction: column; }
+  .camera { width: auto; flex-direction: row; align-items: center; border-left: none; border-top: 1px solid var(--line); }
+  .camera video { width: 120px; }
+}
+
+.debug {
+  max-height: 30vh; overflow: auto;
+  padding: .5em 1em;
+  border-top: 1px solid var(--line);
+  font-size: .85em;
+}
+.debug .log { margin: .4em 0 0; padding-left: 1.5em; color: var(--muted); }
+
+.fatal { margin: auto; text-align: center; padding: 2em; }
