@@ -17,14 +17,20 @@
   fine for screen-to-camera and leaves more room for the code itself)."
   3)
 
+(defonce ^:private matrix-cache (js/WeakMap.))
+
 (defn matrix
   "QR module matrix for the bytes: `{:size n :data Uint8Array(n*n)}`
   (1 = dark). Byte mode, error correction level L (the channel is clean,
-  losses are whole frames and the protocol deals with them)."
+  losses are whole frames and the protocol deals with them).
+  Cached per frame object: the carousel shows the same frames many times."
   [^js bytes]
-  (let [m (.-modules (qrcode/create #js [#js {:data bytes :mode "byte"}]
-                                    #js {:errorCorrectionLevel "L"}))]
-    {:size (.-size m) :data (.-data m)}))
+  (or (.get matrix-cache bytes)
+      (let [m (.-modules (qrcode/create #js [#js {:data bytes :mode "byte"}]
+                                        #js {:errorCorrectionLevel "L"}))
+            result {:size (.-size m) :data (.-data m)}]
+        (.set matrix-cache bytes result)
+        result)))
 
 (defn grid
   "Best grid for `k` square tiles in a `w`×`h` area:
@@ -75,18 +81,28 @@
                       (when (< c size) (recur (inc c) nil)))))))))
 
 (defn draw!
-  "Draws `frames` as a grid of QR codes filling the canvas."
+  "Draws `frames` as a grid of QR codes filling the canvas. Only the tiles
+  whose frame changed since the last call are repainted."
   [^js canvas frames]
   (let [ctx (.getContext canvas "2d")
         w (.-width canvas)
-        h (.-height canvas)]
-    (set! (.-fillStyle ctx) "#fff")
-    (.fillRect ctx 0 0 w h)
-    (when (seq frames)
-      (set! (.-fillStyle ctx) "#000")
-      (doseq [[frame rect] (map vector frames (tile-rects (count frames) w h))
-              :when frame]
-        (draw-matrix! #(.fillRect ctx %1 %2 %3 %4) (matrix frame) rect)))))
+        h (.-height canvas)
+        k (count frames)
+        prev (.-__semagraph canvas)
+        full? (or (nil? prev) (not= [w h k] (:layout prev)))
+        fill! #(.fillRect ctx %1 %2 %3 %4)]
+    (when full?
+      (set! (.-fillStyle ctx) "#fff")
+      (.fillRect ctx 0 0 w h))
+    (doseq [[i frame rect] (map vector (range) frames (tile-rects k w h))
+            :when (or full? (not (identical? frame (get (:frames prev) i))))
+            :let [[x y size] rect]]
+      (set! (.-fillStyle ctx) "#fff")
+      (.fillRect ctx x y size size)
+      (when frame
+        (set! (.-fillStyle ctx) "#000")
+        (draw-matrix! fill! (matrix frame) rect)))
+    (set! (.-__semagraph canvas) {:layout [w h k] :frames frames})))
 
 ;; ---------------------------------------------------------------------------
 ;; Decoding
