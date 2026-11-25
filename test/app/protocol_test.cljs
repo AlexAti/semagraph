@@ -179,8 +179,9 @@
         t (+ 20 (p/stall-ms s))
         s (p/sender-tick s t)]
     (is (= 3 (:level s)) "stalled level 4 → dropped to 3")
-    (is (= {4 1} (:failures s)))
-    (is (= (+ t 2000) (get-in s [:retry-at 4])) "level 4 is off limits for 2 s")))
+    (is (= {:level 4 :fails 1 :until (+ t 2000)} (:ceiling s)) "level 4 and up off limits for 2 s")
+    (is (= {:level 3 :fails 2 :until (+ t 4000)} (:ceiling (#'p/fail s 3 t)))
+        "a lower failure lowers the ceiling and doubles the wait")))
 
 (deftest hold-perturb-and-observe
   (let [s {:auto? true :hold 100 :hold-dir -1 :win-bytes 0 :last-goodput 0 :last-hold-change 0}
@@ -233,12 +234,31 @@
         (is (= 4 level))
         (is (:probe probing))
         (is (= (dec level) (:level failed)))
-        (is (= 1 (get-in failed [:failures level])))
+        (is (= level (get-in failed [:ceiling :level])))
         (is (nil? (:probe failed)))
         (testing "and it is not probed again until its retry time"
           (let [once #(set (keep (fn [[k v]] (when (= 1 (:shows v)) k)) (:inflight %)))
                 ack #(p/sender-ack (assoc %1 :streak 1000)
                                    (p/decode-frame (p/encode-ack 1 0 (once %1))) %2)
-                t (get-in failed [:retry-at level])]
+                t (get-in failed [:ceiling :until])]
             (is (nil? (:probe (ack failed (dec t)))))
             (is (:probe (ack failed t)))))))))
+
+(deftest climb-target
+  (let [s {:level 3}
+        top (dec (count p/ladder))]
+    (is (= 4 (p/climb-target s 0)))
+    (is (nil? (p/climb-target {:level top} 0)) "nothing above the top")
+    (is (= 4 (p/climb-target (assoc s :ceiling {:level 5 :until 500}) 0)) "below the ceiling")
+    (is (nil? (p/climb-target (assoc s :ceiling {:level 4 :until 500}) 0)) "at the ceiling")
+    (is (= 4 (p/climb-target (assoc s :ceiling {:level 4 :until 500}) 500)) "until it expires")))
+
+(deftest ceiling-lifts-on-success-at-it
+  (let [data (random-bytes 5000 3)
+        s (p/new-sender {:tid 1 :meta (meta-for data) :data data :now 0 :level 5})
+        ack-all #(p/sender-ack % (p/decode-frame (p/encode-ack 1 (:next-seq %) #{})) 10)
+        with (fn [probe ceiling] (assoc s :probe {:level probe :from 4 :since 0}
+                                          :ceiling {:level ceiling :fails 1 :until 99999}))]
+    (is (nil? (:ceiling (ack-all (with 5 5)))) "probe at the ceiling succeeded")
+    (is (= 6 (get-in (ack-all (with 5 6)) [:ceiling :level])) "probe below it: ceiling stays")))
+

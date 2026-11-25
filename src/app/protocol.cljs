@@ -361,8 +361,7 @@
     :acked-bytes 0
     :acked-any? false
     :streak 0
-    :failures {}       ; level -> times it failed
-    :retry-at {}       ; level -> earliest time to probe it again
+    :ceiling nil       ; {:level :until :fails}: lowest level known to fail
     :started-at now
     :last-progress now
     :last-hold-change now
@@ -392,10 +391,20 @@
   (max 2 (:tiles (level-config (:level s)))))
 
 (defn- fail
-  "Records a failure of `level`: it may not be probed again for 2 s, doubling per failure."
-  [s level now]
-  (let [s (update-in s [:failures level] (fnil inc 0))]
-    (assoc-in s [:retry-at level] (+ now (* 2000 (js/Math.pow 2 (dec (get-in s [:failures level]))))))))
+  "Records that `level` failed: it and everything denser are off limits for
+  2 s, doubling with each failure until a probe at the ceiling succeeds."
+  [{:keys [ceiling] :as s} level now]
+  (let [fails (inc (:fails ceiling 0))]
+    (assoc s :ceiling {:level (min level (:level ceiling level)) :fails fails
+                       :until (+ now (* 2000 (js/Math.pow 2 (dec (min fails 6)))))})))
+
+(defn climb-target
+  "Level to probe next: one up, unless that is at or above an active ceiling."
+  [{:keys [level ceiling]} now]
+  (let [target (inc level)]
+    (when (and (< target (count ladder))
+               (or (>= now (:until ceiling 0)) (< target (:level ceiling))))
+      target)))
 
 (defn probe-ms
   "How long a level probe may go without a single frame of the new level
@@ -430,16 +439,14 @@
               s (update s :samples push-sample now (:acked-bytes s))
               ;; a probe succeeds as soon as a frame cut at the new level is acked
               s (if (and (:probe s) (some #(>= (:level %) (get-in s [:probe :level])) frames))
-                  (dissoc s :probe)
+                  (cond-> (dissoc s :probe)
+                    (>= (get-in s [:probe :level]) (get-in s [:ceiling :level] 99)) (dissoc :ceiling))
                   s)
-              s (if (and (:auto? s)
-                         (not (:probe s))
-                         (< (:level s) (dec (count ladder)))
-                         (>= (:streak s) (streak-to-climb s))
-                         (>= now (get-in s [:retry-at (inc (:level s))] 0)))
+              target (climb-target s now)
+              s (if (and (:auto? s) (not (:probe s)) target (>= (:streak s) (streak-to-climb s)))
                   (-> s
-                      (assoc :probe {:level (inc (:level s)) :from (:level s) :since now})
-                      (sender-set-level (inc (:level s)) now))
+                      (assoc :probe {:level target :from (:level s) :since now})
+                      (sender-set-level target now))
                   s)
               s (schedule s now)]
           (cond-> s
