@@ -133,6 +133,7 @@
                                    ;; now we display first chunk and wait for ack
                                    (swap! status assoc
                                           :n 1
+                                          :mode :send
                                           :uploadeable-content (rest chunk-arrays)
                                           :qrtext a
                                           )))])))))
@@ -151,7 +152,7 @@
 (defn receive-new-ack [res]
   (let [res (.-rawBytes res)
         n (:n @status)]
-    (println "The first byte is " (first res) "and n is " (:n @status))
+    (log (str "The first byte is " (first res) "and n is " (:n @status)))
     (when (and (> n 0)
                (= n (first res)))
       advance-qr)))
@@ -159,14 +160,15 @@
 (declare enable-file-download)
 (defn receive-new-chunk [res]
   (log (.-text res))
-  (println "The first byte is " (first (.-rawBytes res)) "and n is " (:n @status))
+  (log (str "The first byte is " (first (.-rawBytes res)) "and n is " (:n @status)))
   (let [chunk-n (first (.-rawBytes res))
         res (rest (.-rawBytes res))]
     ;; Only for first chunk received
     (when (and (= 1 chunk-n)
                (= 0 (:n @status)))
       (swap! status assoc :downloaded-content []
-                          :mode :receive))
+             ;:mode :receive
+             ))
     ;; Every chunk
     (swap! status #(-> %
                        (update :n next-n)
@@ -174,7 +176,7 @@
                        (update :qrtext chunk-n)))
     ;; Only for last chunk received
     (when (= chunk-n 0)
-      (swap! status assoc :mode :send)
+      (swap! status assoc :mode :file-available)
       (enable-file-download "out.txt" (:downloaded-content @status)))))
 
 (defn receive-new-qr [res]

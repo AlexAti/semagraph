@@ -26,5 +26,13 @@
 - Loop
 - Fix deploy (index in target from public, npm installs from clean slate)
 - Work on performance
+  - center qr
+  - real time speed measure
+  - quicker reads at receiver, sender
+  - resize qr to have low bytes really big
+  - start with low bytes per chunk, dynamically adapt
+- Review workflow
+- Fix for all browsers
+- Select file to be sent (mobile)
 - Prettify
 - deps.edn instead of npm?
