@@ -288,6 +288,7 @@
     :acked-bytes 0
     :acked-any? false
     :streak 0
+    :failures {}     ; level -> times it stalled
     :started-at now
     :last-progress now
     :samples [[now 0]]
@@ -310,6 +311,15 @@
           (cond-> (< level (:level s)) resplit)
           (fill-slots now)))))
 
+(defn streak-to-climb
+  "Quick acks needed in a row before trying the next level: 3 screenfuls,
+  doubled for every time the next level has already stalled (backoff, so the
+  sender doesn't keep bouncing against a level the camera can't read)."
+  [s]
+  (let [tiles (:tiles (level-config (:level s)))
+        fails (get-in s [:failures (inc (:level s))] 0)]
+    (* 3 tiles (js/Math.pow 2 (min fails 6)))))
+
 (defn sender-ack
   "Processes a decoded ACK frame."
   [s ack now]
@@ -329,10 +339,9 @@
                     (assoc :last-progress now :acked-any? true)
                     (update :streak #(if all-fast? (+ % (count newly)) 0)))
               s (update s :samples push-sample now (:acked-bytes s))
-              tiles (:tiles (level-config (:level s)))
               s (if (and (:auto? s)
-                         (>= (:streak s) (* 3 tiles))
-                         (< (:level s) (dec (count ladder))))
+                         (< (:level s) (dec (count ladder)))
+                         (>= (:streak s) (streak-to-climb s)))
                   (sender-set-level s (inc (:level s)) now)
                   s)
               s (fill-slots s now)]
@@ -347,7 +356,9 @@
            (:acked-any? s)
            (> (- now (:last-progress s)) stall-ms)
            (pos? (:level s)))
-    (-> (sender-set-level s (dec (:level s)) now)
+    (-> s
+        (update-in [:failures (:level s)] (fnil inc 0))
+        (sender-set-level (dec (:level s)) now)
         (assoc :last-progress now))
     s))
 

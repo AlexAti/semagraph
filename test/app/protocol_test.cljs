@@ -166,3 +166,16 @@
         rx (reduce #(p/receiver-frame %1 (p/decode-frame %2) 1) rx (p/sender-frames s))]
     (is (= 999 (:tid rx)))
     (is (not (:done? rx)) "only META+first chunk so far")))
+
+(deftest stall-backoff
+  (let [data (random-bytes 50000 1)
+        s (p/new-sender {:tid 1 :meta (meta-for data) :data data :now 0 :level 4})
+        base (p/streak-to-climb s)
+        ;; get one ack so the sender knows a receiver exists, then stall
+        s (p/sender-ack s {:type :ack :tid 1 :next 1 :bitmap 0} 10)
+        s (p/sender-tick s (+ 20 p/stall-ms))]
+    (is (= 3 (:level s)) "stalled level 4 → dropped to 3")
+    (is (= {4 1} (:failures s)))
+    (is (= (* 2 (* 3 (:tiles (p/level-config 3)))) (p/streak-to-climb s))
+        "climbing back to 4 needs a doubled streak")
+    (is (pos? base))))
