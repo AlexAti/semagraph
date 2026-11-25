@@ -81,7 +81,8 @@
       :reagent-render
       (fn [node camera-id]
         (let [{:keys [cameras camera-error]} @app]
-          [:div.camera
+          [:aside.camera
+           [:div.label "This camera"]
            [:video {:ref #(reset! video %) :playsInline true :muted true :autoPlay true}]
            (when camera-error [:div.error camera-error])
            (when (< 1 (count cameras))

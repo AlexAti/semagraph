@@ -108,16 +108,25 @@ select {
 }
 
 .camera {
-  position: absolute; right: 1em; bottom: 6em; z-index: 3;
-  width: 220px;
-  display: flex; flex-direction: column; gap: .3em;
+  width: 220px; flex: none;
+  padding: .8em;
+  border-left: 1px solid var(--line);
+  background: var(--panel);
+  display: flex; flex-direction: column; gap: .5em;
 }
+.camera .label { font-size: .8em; color: var(--muted); text-transform: uppercase; letter-spacing: .06em; }
 .camera video {
   width: 100%; border-radius: var(--radius);
   border: 1px solid var(--line); background: #000;
   transform: scaleX(-1); /* mirror, like a selfie view */
 }
-.camera .error { font-size: .85em; background: var(--panel); padding: .4em; border-radius: 6px; }
+.camera .error { font-size: .85em; }
+
+@media (max-width: 700px) {
+  main { flex-direction: column; }
+  .camera { width: auto; flex-direction: row; align-items: center; border-left: none; border-top: 1px solid var(--line); }
+  .camera video { width: 120px; }
+}
 
 .debug {
   max-height: 30vh; overflow: auto;
