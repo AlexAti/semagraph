@@ -1,276 +1,184 @@
 (ns app.main
-  (:require [cljs.pprint :refer [pprint]]
-            [reagent.core :as r]
-            [reagent.dom :as rd]
-            [qrcode :as qr]
-            ["@zxing/library" :as zx]))
+  (:require [reagent.core :as r]
+            [reagent.dom.client :as rdc]
+            [app.camera :as camera]
+            [app.channel.qr :as qr]
+            [app.node :as node]
+            [app.ui :as ui]))
 
-;; Global state
+;; ---------------------------------------------------------------------------
+;; State
 
-(defonce status (r/atom {:download-link-href "#"
-                         :log []
-                         :mode :receive
-                         :n 0}))
+(def params (js/URLSearchParams. (.. js/window -location -search)))
 
+(def loopback?
+  "`?loopback` in the URL: two nodes in one page, each one reading the other's
+  canvas instead of a camera. For demos and testing without two laptops.
+  `?loopback=hard` degrades the copied image (small, blurry, low contrast)
+  to roughly mimic a webcam looking at a screen."
+  (.has params "loopback"))
 
-;; Dynamic html components
+(def grab-opts
+  (if (= "hard" (.get params "loopback"))
+    {:max-width 640 :filter "blur(1.2px) contrast(0.7) brightness(1.1)"}
+    {}))
 
-(defn dropzone [parse-file]
-  "parse-file: function to be called with the dropped file as 'File' argument"
-  [:form#upload
-   [:div#dropzone {:on-drag-over #(do
-                                    (.stopPropagation %)
-                                    (.preventDefault %)
-                                    ;; maybe do something
-                                    false)
-                   :on-drag-leave #(do
-                                     (.stopPropagation %)
-                                     (.preventDefault %)
-                                     ;; maybe do something
-                                     false)
-                   :on-drop #(do
-                               (.stopPropagation %)
-                               (.preventDefault %)
-                               (let [flist (->> (.. % -dataTransfer -files))]
-                                 (if (< 1 (. flist -length))
-                                   (js/alert "Sorry but I can't handle more than one file at the moment.")
-                                   (parse-file (. flist item 0))))
-                               false)}
-    "Drop a file here to start serving it!"]])
+(defonce app (r/atom {:cameras []
+                      :camera-id (or (.getItem js/localStorage "semagraph.camera") "")
+                      :camera-error nil}))
 
-(defn forget-file-button []
-  [:button {:on-click #(do (.stopPropagation %)
-                           (.preventDefault %)
-                           (swap! status assoc :n 0 :mode :receive)
-                           (swap! status dissoc :uploadeable-content :qrtext)
-                           false)}
-   "Cancel file upload"])
+(defonce me (node/create "me"))
+(defonce node-a (node/create "A"))
+(defonce node-b (node/create "B"))
 
-(defn qrzone [qrtext]
-  (r/create-class {:display-name "qrzone"
-                   :component-did-mount #(. qr toCanvas
-                                            (js/document.getElementById "qrcode")
-                                            (clj->js [{:data (:qrtext @status)
-                                                       :mode "byte"}]))
-                   :component-did-update #(. qr toCanvas
-                                             (js/document.getElementById "qrcode")
-                                             (clj->js [{:data (:qrtext @status)
-                                                        :mode "byte"}]))
-                   :reagent-render (fn [qrtext] [:canvas#qrcode])}))
+(defonce canvases
+  ;; node id -> canvas element, for loopback grabbing (plain atom: no re-renders)
+  (atom {}))
 
-(defn sendzone []
-  [:div#sendzone
-   [:p (str "A file of size "
-            ;; (count (:content @status))
-            "is ready to be served.")]
-   [qrzone (:qrtext @status)]
-   [forget-file-button]])
+(defn nodes [] (if loopback? [node-a node-b] [me]))
 
-(defn receivezone []
-  [:div#receivezone
-   [:p "Acknowledging chunks..."]
-   [qrzone (:n @status)]])
+(def channel qr/channel)
 
-(defn logzone []
-  [:div
-   [:div
-    [:h5 "Status"]
-    [:p (with-out-str (pprint @status))]]
-   [:div
-    [:h5 "Log"]
-    (into [:div]
-          (for [l (:log @status)]
-            [:p l]))
-    [:p {:style ; no funciona bien por algún motivo
-         (comment) (comment {:display (if (:download-link-visible @status) "block" "hidden")})
-         "display:hidden;"}
-     "File is available for download " [:a {:href (:download-link-href @status) :download true} "here."]]]])
+;; ---------------------------------------------------------------------------
+;; Scanning
 
+(defn- scan! [node grab]
+  (camera/start-scanning!
+   {:grab grab
+    :decode (:decode channel)
+    :on-result (fn [payloads ms] (node/on-scan! node payloads ms))
+    :on-error (fn [e] (js/console.warn "scan error" e))}))
 
-;; Functionality
+(defn camera-view
+  "Webcam preview (bottom corner) plus the scan loop feeding `node`."
+  [node]
+  (let [video (atom nil)
+        stream (atom nil)
+        stop-scan (atom nil)
+        open! (fn [device-id]
+                (camera/close! @stream)
+                (-> (camera/open! @video device-id)
+                    (.then (fn [s]
+                             (reset! stream s)
+                             (swap! app assoc :camera-error nil)
+                             (camera/list-cameras)))
+                    (.then #(swap! app assoc :cameras %))
+                    (.catch #(swap! app assoc :camera-error (camera/camera-error-message %)))))]
+    (r/create-class
+     {:display-name "camera-view"
+      :component-did-mount
+      (fn [this]
+        (open! (:camera-id @app))
+        (reset! stop-scan (scan! node (camera/grabber #(deref video)))))
+      :component-did-update
+      (fn [this [_ _ old-id]]
+        (let [[_ _ new-id] (r/argv this)]
+          (when (not= old-id new-id) (open! new-id))))
+      :component-will-unmount
+      (fn []
+        (some-> @stop-scan (apply []))
+        (camera/close! @stream))
+      :reagent-render
+      (fn [node camera-id]
+        (let [{:keys [cameras camera-error]} @app]
+          [:div.camera
+           [:video {:ref #(reset! video %) :playsInline true :muted true :autoPlay true}]
+           (when camera-error [:div.error camera-error])
+           (when (< 1 (count cameras))
+             [:select {:value camera-id
+                       :on-change (fn [e]
+                                    (let [id (.. e -target -value)]
+                                      (.setItem js/localStorage "semagraph.camera" id)
+                                      (swap! app assoc :camera-id id)))}
+              [:option {:value ""} "Default camera"]
+              (for [{:keys [id label]} cameras]
+                ^{:key id} [:option {:value id} label])])]))})))
 
-(defn log [msg]
-  (swap! status update :log conj msg))
+(defn loopback-wiring
+  "Invisible component that runs one scan loop per node, each one grabbing
+  the *other* node's canvas."
+  []
+  (let [stops (atom [])]
+    (r/create-class
+     {:display-name "loopback-wiring"
+      :component-did-mount
+      (fn []
+        (reset! stops
+                [(scan! node-a (apply camera/grabber #(get @canvases "B") (mapcat identity grab-opts)))
+                 (scan! node-b (apply camera/grabber #(get @canvases "A") (mapcat identity grab-opts)))]))
+      :component-will-unmount
+      (fn [] (doseq [s @stops] (s)))
+      :reagent-render (fn [] [:<>])})))
 
-(defn next-n [n]
-  "Used for 2 different things:
-    - given n, give me next n
-    - given [0, 254][255, x], give me [1, 255]"
-  (inc (mod n 255)))
+(defn- remember-canvas [id]
+  (fn [el] (swap! canvases assoc id el)))
 
-(defn -plan-slices [bytes chunksize]
-  "Returns a list of [start end index] vectors (index starts at 1)"
-  (let [byterange (for [n (range)
-                        :let [bb (* (inc n) (dec chunksize))]
-                        :while (> bytes bb)]
-                    [(- bb (dec chunksize)) bb])
-        byterange (if (zero? (mod bytes (dec chunksize)))
-                    byterange
-                    (concat byterange [[(- bytes (mod bytes (dec chunksize))) bytes]]))]
-    (map conj byterange (map next-n (range)))))
+;; ---------------------------------------------------------------------------
+;; App
 
-(defn as-binary-array [n]
-  (let [a (js/window.Uint8Array. 1)]
-    (aset a 0 n)
-    a))
+(defn header []
+  [:header
+   [:span.logo "Semagraph"]
+   [:span.muted.tagline "file transfer through light"]
+   [:span.spacer]
+   (if loopback?
+     [:a {:href "?"} "use camera"]
+     [:a {:href "?loopback"} "loopback demo"])
+   [:a {:href "#" :on-click (fn [e]
+                              (.preventDefault e)
+                              (doseq [n (nodes)] (swap! n update :debug? not)))}
+    "debug"]])
 
-(defn parse-file [blob]
-  (-> (.arrayBuffer blob) ; for big files we can convert to a stream instead
-      (.then #(do (let [plan (-plan-slices (.-size blob) 1000)
-                        b (.-Blob js/window)
-                        chunk-blobs (map (fn [[s e n]]
-                                           (b. [(as-binary-array (if (= e (.-size blob)) 0 n))
-                                                (.slice blob s e)]
-                                               (clj->js {:type (.-type blob)})))
-                                         plan)
-                        ui8 (.-Uint8ClampedArray js/window)
-                        chunk-arrays (map (fn [b]
-			                    (.then (.arrayBuffer b)
-					           (fn [a] (ui8. a))))
-                                          chunk-blobs)
-                        _ (.then (first chunk-arrays)
-                                 (fn [a]
-                                   ;; now we display first chunk and wait for ack
-                                   (swap! status assoc
-                                          :n 1
-                                          :mode :send
-                                          :uploadeable-content (rest chunk-arrays)
-                                          :qrtext a
-                                          )))])))))
+(defn app-view []
+  [:div.app {:class (when loopback? "loopback")}
+   [header]
+   (cond
+     (and (not loopback?) (not (camera/secure-context?)))
+     [:div.fatal
+      [:p "The camera only works on HTTPS or localhost."]
+      [:p [:a {:href "?loopback"} "Try the loopback demo"] " or open this page over HTTPS."]]
 
-(defn advance-qr []
-  (if (empty? (:uploadeable-content @status))
-    (swap! status #(-> %
-                       (assoc :n 0)
-                       (dissoc :qrtext :uploadeable-content)))
-    (.then (first (:uploadeable-content @status))
-           (fn [c] (swap! status #(-> %
-                                      (assoc :qrtext c)
-                                      (update :n next-n)
-                                      (update :uploadeable-content rest)))))))
+     (and (not loopback?) (not (camera/supported?)))
+     [:div.fatal [:p "This browser can't access the camera."]]
 
-(defn receive-new-ack [res]
-  (let [res (.-rawBytes res)
-        n (:n @status)]
-    (log (str "The first byte is " (first res) "and n is " (:n @status)))
-    (when (and (> n 0)
-               (= n (first res)))
-      advance-qr)))
+     loopback?
+     [:main.pair
+      [ui/node-view node-a {:channel channel :title "A" :on-canvas (remember-canvas "A")}]
+      [ui/node-view node-b {:channel channel :title "B" :on-canvas (remember-canvas "B")}]
+      [loopback-wiring]]
 
-(declare enable-file-download)
-(defn receive-new-chunk [res]
-  (log (.-text res))
-  (log (str "The first byte is " (first (.-rawBytes res)) "and n is " (:n @status)))
-  (let [chunk-n (first (.-rawBytes res))
-        res (rest (.-rawBytes res))]
-    ;; Only for first chunk received
-    (when (and (= 1 chunk-n)
-               (= 0 (:n @status)))
-      (swap! status assoc :downloaded-content []
-             ;:mode :receive
-             ))
-    ;; Every chunk
-    (swap! status #(-> %
-                       (update :n next-n)
-                       (update :downloaded-content conj res)
-                       (update :qrtext chunk-n)))
-    ;; Only for last chunk received
-    (when (= chunk-n 0)
-      (swap! status assoc :mode :file-available)
-      (enable-file-download "out.txt" (:downloaded-content @status)))))
+     :else
+     [:main
+      [ui/node-view me {:channel channel}]
+      [camera-view me (:camera-id @app)]])])
 
-(defn receive-new-qr [res]
-  (if (= :send (:mode @status))
-    (receive-new-ack res)
-    (receive-new-chunk res)))
+;; ---------------------------------------------------------------------------
+;; Lifecycle
 
-(defn start-listening []
-  (let [codeReader (.-BrowserQRCodeReader zx)
-        codeReader (codeReader.)
-        _ (-> (.getVideoInputDevices codeReader)
-              (.then (fn [devs]
-                       (swap! status assoc :device (.-deviceId (first devs))))))
-        _ (.decodeFromInputVideoDeviceContinuously codeReader
-                                                   (:device @status)
-                                                   "preview"
-                                                   (fn [res err]
-                                                     (when res
-                                                       (receive-new-qr res))
-                                                     (comment (when err
-                                                                "As long as this error belongs into one of the following categories \\
-                                                      the code reader is going to continue as excepted. \\
-                                                      Any other error will stop the decoding loop: \\
-                                                      NotFoundException, ChecksumException, FormatException"
-                                                                (.log js/console (str "error: " err))))))]))
+(defonce root (atom nil))
+(defonce ticker (atom nil))
 
-(defn enable-file-download [filename binary-arraybuffer-list]
-  (let [;fl (. js/Buffer from binary-arraybuffer)
-        _ (log "file download en marcha")
-        b (.-Blob js/window)
-        val (. js/URL createObjectURL (b. binary-arraybuffer-list
-                                              (clj->js {:type "text/plain"})))
-        _ (swap! status assoc :download-link-href val)
-        _ (log (str "ahora la dir es " ))])
-  ;; we can autoclick for the download
-  "function downloadBuffer(arrayBuffer, fileName) {
-  const a = document.createElement('a')
-  a.href = URL.createObjectURL(new Blob(
-    [ arrayBuffer ],
-    { type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' }
-  ))
-  a.download = fileName
-  a.click()
-}
-"
-  )
+(defn- on-key [e]
+  (when (and (= "d" (.-key e))
+             (not (#{"INPUT" "SELECT" "TEXTAREA"} (.. e -target -tagName))))
+    (doseq [n (nodes)] (swap! n update :debug? not))))
 
-(comment "
-a.href = window.URL.createObjectURL(new Blob(['Test,Text'], {type: 'text/csv'}));
-
-function save(filename, data) {
-    const blob = new Blob([data], {type: 'text/csv'});
-    if(window.navigator.msSaveOrOpenBlob) {
-        window.navigator.msSaveBlob(blob, filename);
-    }
-    else{
-        const elem = window.document.createElement('a');
-        elem.href = window.URL.createObjectURL(blob);
-        elem.download = filename;
-        document.body.appendChild(elem);
-        elem.click();
-        document.body.removeChild(elem);
-    }
-}")
-
-;; App lifecycle
-
-(defn render! [component]
-  (rd/render component
-             (js/document.getElementById "app")))
-
-(defn app []
-  [:div
-   [:div#sender
-    (if (:uploadeable-content @status)
-      [sendzone]
-      [dropzone parse-file])]
-   [:div#receiver
-    [:p "Video"]
-    (when (= :receive (:mode @status))
-      [receivezone])
-    [:video#preview]]
-   [logzone]])
+(defn stop!
+  "Called before hot reload: unmount so cameras and scan loops shut down."
+  []
+  (some-> @ticker js/clearInterval)
+  (js/window.removeEventListener "keydown" on-key)
+  (some-> @root .unmount)
+  (reset! root nil))
 
 (defn reload! []
-  (render! [app])
-  (start-listening))
+  (reset! root (rdc/create-root (js/document.getElementById "app")))
+  (rdc/render @root [app-view])
+  (js/window.addEventListener "keydown" on-key)
+  (reset! ticker (js/setInterval #(doseq [n (nodes)] (node/tick! n)) 250)))
 
 (defn main! []
-  (if (and (. js/window -Blob)
-           (. js/window -File)
-           (. js/window -FileList)
-           (. js/window -FileReader)
-;           (. js/window -FileWriter)
-           )
-    (reload!)
-    (render! [:p "Sorry but full File API support is required..."])))
+  (qr/init! {:wasm-url "zxing_reader.wasm"})
+  (when loopback?
+    (doseq [n (nodes)] (swap! n assoc :auto-download? false)))
+  (reload!))
