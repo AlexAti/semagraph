@@ -1,0 +1,168 @@
+(ns app.protocol-test
+  (:require [cljs.test :refer [deftest is testing]]
+            [app.protocol :as p]))
+
+;; ---------------------------------------------------------------------------
+;; Helpers
+
+(defn- rng
+  "Tiny deterministic PRNG (mulberry32) so simulations are reproducible."
+  [seed]
+  (let [state (atom seed)]
+    (fn []
+      (let [t (swap! state #(bit-or (+ % 0x6D2B79F5) 0))
+            t (js/Math.imul (bit-xor t (unsigned-bit-shift-right t 15)) (bit-or t 1))
+            t (bit-xor t (+ t (js/Math.imul (bit-xor t (unsigned-bit-shift-right t 7))
+                                            (bit-or t 61))))]
+        (/ (unsigned-bit-shift-right (bit-xor t (unsigned-bit-shift-right t 14)) 0)
+           4294967296)))))
+
+(defn- random-bytes [n seed]
+  (let [r (rng seed)
+        a (js/Uint8Array. n)]
+    (dotimes [i n] (aset a i (js/Math.floor (* 256 (r)))))
+    a))
+
+(defn- bytes= [^js a ^js b]
+  (and (= (.-length a) (.-length b))
+       (every? #(= (aget a %) (aget b %)) (range (.-length a)))))
+
+(def meta-for (fn [data] {:name "file.bin" :mime "application/octet-stream"
+                          :size (.-length data) :sha256 "x"}))
+
+(defn- simulate
+  "Runs a full transfer over a lossy, duplicating, reordering 'channel'.
+  Each step the receiver sees a random subset of the sender's tiles and the
+  sender sees the receiver's ACK with some probability.
+  Returns `{:sender :receiver :steps}`."
+  [data {:keys [seed loss level auto? max-steps stall-every]
+         :or {seed 1 loss 0 level p/default-level auto? true max-steps 20000}}]
+  (let [r (rng seed)]
+    (loop [now 0
+           s (p/new-sender {:tid 4242 :meta (meta-for data) :data data :now 0
+                            :level level :auto? auto?})
+           rx (p/new-receiver nil 0)
+           step 0]
+      (if (or (and (:done? s) (:done? rx)) (>= step max-steps))
+        {:sender s :receiver rx :steps step}
+        (let [now (+ now 100)
+              stalled? (and stall-every (< (mod step stall-every) 40))
+              ;; receiver camera: random subset of tiles, shuffled, some twice
+              seen (->> (p/sender-frames s)
+                        (remove nil?)
+                        (mapcat #(if (< (r) 0.2) [% %] [%]))
+                        (remove (fn [_] (or stalled? (< (r) loss))))
+                        (sort-by (fn [_] (r))))
+              rx (reduce #(p/receiver-frame %1 (p/decode-frame %2) now) rx seen)
+              ack (p/receiver-ack-frame rx)
+              s (if (and ack (not stalled?) (>= (r) loss))
+                  (p/sender-ack s (p/decode-frame ack) now)
+                  s)
+              s (p/sender-tick s now)]
+          (recur now s rx (inc step)))))))
+
+;; ---------------------------------------------------------------------------
+;; Framing
+
+(deftest frame-round-trip
+  (testing "META"
+    (let [m {:name "naïve résumé.pdf" :mime "application/pdf" :size 1234 :sha256 "abc"}
+          f (p/decode-frame (p/encode-meta 7 m))]
+      (is (= :meta (:type f)))
+      (is (= 7 (:tid f)))
+      (is (= 0 (:seq f)))
+      (is (= m (:meta f)))))
+  (testing "DATA"
+    (let [payload (js/Uint8Array. #js [0 1 2 255])
+          f (p/decode-frame (p/encode-data 65535 40 10 123456 payload))]
+      (is (= :data (:type f)))
+      (is (= 65535 (:tid f)))
+      (is (= 40 (:seq f)))
+      (is (= 10 (:base f)))
+      (is (= 123456 (:offset f)))
+      (is (bytes= payload (:bytes f)))))
+  (testing "ACK with high bits set"
+    (let [f (p/decode-frame (p/encode-ack 1 99 (bit-or 1 (bit-shift-left 1 31))))]
+      (is (= :ack (:type f)))
+      (is (= 99 (:next f)))
+      (is (p/acked? f 98))
+      (is (not (p/acked? f 99)))
+      (is (p/acked? f 100))
+      (is (not (p/acked? f 101)))
+      (is (p/acked? f 131))
+      (is (not (p/acked? f 132)))))
+  (testing "garbage is rejected"
+    (is (nil? (p/decode-frame nil)))
+    (is (nil? (p/decode-frame (js/Uint8Array. #js [1 2 3]))))
+    (is (nil? (p/decode-frame (js/Uint8Array. #js [9 2 0 0 0 0 0 1 0 0 0 0 0]))))
+    (is (nil? (p/decode-frame (js/Uint8Array. #js [1 3 0 0 0 0 0 1]))))
+    (is (nil? (p/decode-frame (.encode (js/TextEncoder.) "http://example.com"))))))
+
+;; ---------------------------------------------------------------------------
+;; Transfers
+
+(deftest size-edge-cases
+  (doseq [level [0 p/default-level]
+          :let [chunk (:chunk (p/level-config level))]
+          n [0 1 (dec chunk) chunk (inc chunk) (* 3 chunk) (inc (* 7 chunk))]]
+    (testing (str "size " n " at level " level " on a perfect channel")
+      (let [data (random-bytes n n)
+            {:keys [sender receiver]} (simulate data {:level level :auto? false})]
+        (is (:done? sender))
+        (is (:done? receiver))
+        (is (= (meta-for data) (:meta receiver)))
+        (is (bytes= data (p/assemble receiver)))))))
+
+(deftest lossy-channel
+  (doseq [seed [1 2 3]
+          level [0 4 7 10]]
+    (testing (str "seed " seed ", level " level ", 30% loss, dups, reordering")
+      (let [data (random-bytes 5000 seed)
+            {:keys [sender receiver steps]} (simulate data {:seed seed :loss 0.3
+                                                            :level level :auto? false})]
+        (is (:done? sender) (str "sender not done after " steps " steps"))
+        (is (:done? receiver))
+        (is (bytes= data (p/assemble receiver)))
+        (when (< level 7) ; at the top levels 5000 bytes fit on one screen
+          (is (pos? (:dups receiver)) "duplicates were exercised"))))))
+
+(deftest adaptive-with-stalls
+  (testing "levels up on a good link and re-splits frames when it stalls"
+    (let [data (random-bytes 20000 9)
+          {:keys [sender receiver]} (simulate data {:seed 9 :loss 0.1 :level 2
+                                                    :stall-every 150})]
+      (is (:done? sender))
+      (is (:done? receiver))
+      (is (bytes= data (p/assemble receiver)))))
+  (testing "level goes up on a perfect link"
+    (let [data (random-bytes 30000 3)
+          {:keys [sender]} (simulate data {:level 0})]
+      (is (:done? sender))
+      (is (> (:level sender) 3)))))
+
+(deftest resplit-forwards-receiver
+  (testing "frames abandoned by a re-split don't block the receiver's cumulative ack"
+    (let [data (random-bytes 3000 5)
+          s0 (p/new-sender {:tid 1 :meta (meta-for data) :data data :now 0
+                            :level 5 :auto? false})
+          ;; receiver gets META only; then the link stalls and the sender drops
+          ;; to level 0, which re-splits all big in-flight frames
+          rx (p/receiver-frame (p/new-receiver nil 0)
+                               (p/decode-frame (first (p/sender-frames s0))) 0)
+          s1 (p/sender-ack s0 (p/decode-frame (p/receiver-ack-frame rx)) 10)
+          s2 (p/sender-set-level s1 0 20)
+          small-chunk (:chunk (p/level-config 0))]
+      (is (every? #(<= (:len %) small-chunk) (vals (:inflight s2))))
+      (let [f (p/decode-frame (first (p/sender-frames s2)))
+            rx2 (p/receiver-frame rx f 30)]
+        (is (> (:base f) 1) "base skips the abandoned seqs")
+        (is (> (:next rx2) 1) "receiver moved past abandoned seqs")))))
+
+(deftest new-transfer-resets-receiver
+  (let [a (random-bytes 10 1)
+        b (random-bytes 10 2)
+        {rx :receiver} (simulate a {})
+        s (p/new-sender {:tid 999 :meta (meta-for b) :data b :now 0})
+        rx (reduce #(p/receiver-frame %1 (p/decode-frame %2) 1) rx (p/sender-frames s))]
+    (is (= 999 (:tid rx)))
+    (is (not (:done? rx)) "only META+first chunk so far")))
