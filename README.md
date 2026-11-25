@@ -1,251 +1,211 @@
 # Semagraph
 
 A toy file-transfer tool that moves a file between two laptops **using only their
-screens and cameras**. You drop a file in one browser, it is chopped into chunks
-that are shown as QR codes, and the other laptop reads them with its webcam and
-offers the reassembled file for download. Each side acknowledges chunks by
-showing its own QR code back.
+screens and cameras**. Drop a file in one browser. It is chopped into chunks
+shown as a grid of QR codes, and the other laptop reads them with its webcam and
+offers the reassembled file for download. The receiver answers by showing an
+acknowledgement QR code back, which the sender reads with *its* webcam.
 
 It is intentionally impractical: the point is to show that *any* channel
-(light, sound, …) can carry data, not to be fast. Expect throughput in the
-low KB/s at best.
+(light, sound, …) can carry data, not to be fast.
 
-> Status: **incomplete / not working end-to-end.** See [Known bugs](#known-bugs).
+Live: GitHub Pages serves `docs/`.
+
+## Using it
+
+1. Open the page on both laptops and allow camera access. The camera only works
+   on **HTTPS or localhost**, so use the GitHub Pages URL (or a tunnel) on at
+   least the second laptop.
+2. Put the laptops face to face, so each webcam sees the other screen.
+3. Drop a file (or click *Send a file*) on one of them. The other one starts
+   receiving by itself, verifies the SHA-256 and downloads the file with its
+   original name.
+
+The sender adapts the number of codes and their size to what the link can
+carry (*auto*), or you can pick a level by hand with − / +.
+Press **d** for the debug panel.
+
+No second laptop? Open **`?loopback`**: two nodes side by side, each one
+"filming" the other's canvas. **`?loopback=hard`** blurs, shrinks and washes out
+that copy, to roughly mimic a webcam pointed at a screen.
 
 ## How to develop
 
-Requirements: Node/npm, a JDK (for shadow-cljs).
+Requirements: Node/npm and a JDK ≥ 21 (for shadow-cljs).
 
 ```sh
-npm install            # react, react-dom, qrcode, @zxing/library
-npx shadow-cljs watch app   # (currently uses a global shadow-cljs, see TODO)
+npm install
+npm run dev        # shadow-cljs watch app + test, http://localhost:8080
+npm test           # unit tests in Node (protocol + QR encode/decode)
+npm run release    # optimized build into docs/ (+ index.html, css, wasm)
 ```
 
-Open http://localhost:8080 . Or from Emacs: `M-x cider-jack-in-cljs`.
+From Emacs: `M-x cider-jack-in-cljs`, pick shadow and the `:app` build.
 
-Camera access (`getUserMedia`) only works in a **secure context**: `localhost`
-or HTTPS. To test with two laptops, at least one of them must load the app over
-HTTPS (e.g. the GitHub Pages deploy), or you need a local HTTPS dev server.
-
-## How to release
-
-```sh
-shadow-cljs release app
-```
-
-Output goes to `docs/`, which GitHub Pages serves. **Caveat:** the `docs/`
-currently in git is a *dev/watch* build (4 MB `main.js`, `cljs-runtime/`,
-devtools client, source maps). See TODO.
+Commit the `docs/` produced by `npm run release` to deploy.
 
 ---
 
 ## Architecture
 
-### Files
+```
+src/app/
+  protocol.cljs     PURE: frames, sender & receiver state machines, adaptation
+  channel/qr.cljs   draws frames as a grid of QR codes, decodes all codes in an image
+  camera.cljs       getUserMedia, camera list, scan loop (one decode in flight)
+  node.cljs         one end of the link: role + protocol state + side effects
+  ui.cljs           Reagent components
+  main.cljs         wiring: camera mode vs loopback mode, ticks, hot reload
+test/app/           protocol simulation tests, QR round-trip tests (Node)
+public/             index.html + main.css, copied to docs/ on release
+docs/               release build served by GitHub Pages
+```
 
-| Path | Purpose |
-|---|---|
-| `src/app/main.cljs` | The whole app (~280 lines): UI, chunking, protocol, camera. |
-| `public/index.html`, `public/main.css` | Static shell, copied into `docs/` by a build hook. |
-| `shadow-cljs.edn` | Single `:app` browser build → `docs/`, dev server on :8080. |
-| `docs/` | Build output, committed for GitHub Pages. |
-
-### Stack
-
-- **ClojureScript** compiled with **shadow-cljs**.
-- **Reagent 1.1.1** (React 18) for UI, one global `r/atom` (`status`) for all state.
-- **`qrcode`** (npm) renders QR codes onto a `<canvas>` in byte mode.
-- **`@zxing/library`** `BrowserQRCodeReader` continuously decodes QR codes from the
-  `<video id="preview">` webcam feed.
+**Stack:** ClojureScript + shadow-cljs 3, Reagent 2 on React 19
+(`reagent.dom.client`), [`qrcode`](https://github.com/soldair/node-qrcode) for
+the module matrix (the canvas drawing is ours), and
+[`zxing-wasm`](https://github.com/Sec-ant/zxing-wasm) for decoding. It reads
+several codes per image and returns the decoded payload bytes. Its wasm is
+self-hosted next to `index.html` instead of loaded from a CDN.
 
 ### Data flow
 
 ```
- SENDER                                         RECEIVER
- ──────                                         ────────
- drop file ─► parse-file                         start-listening (ZXing, webcam)
-   plan slices of 999 bytes                           │
-   chunk = [1-byte seq#][≤999 bytes]                  ▼
-   show chunk #1 as QR  ───── screen → camera ──► receive-new-chunk
-                                                   append payload, show ACK QR [seq#]
- receive-new-ack ◄──────── camera ← screen ──────────┘
-   if ack == current seq# → advance-qr
-   show next chunk …
- last chunk has seq# = 0 ──────────────────────► seq# 0 ⇒ build Blob,
-                                                   show download link
+ SENDER                                          RECEIVER
+ drop file → SHA-256 → new-sender                scan loop (camera → ImageData → zxing)
+ tiles = [META, DATA 1, DATA 2, …]                   │
+ draw K QR codes ─────── screen → camera ──────► receiver-frame (place bytes by offset)
+                                                 draw ACK QR [next, bitmap]
+ sender-ack ◄────────── camera ← screen ─────────────┘
+ free acked tiles, fill with new chunks           covered == size → assemble,
+ adapt level (codes × chunk size)                 verify SHA-256, download
 ```
 
-### Protocol (as designed)
+### Protocol (`app.protocol`)
 
-- **Stop-and-wait ARQ** with an 8-bit sequence number cycling 1..255 (`next-n`).
-  Seq `0` is overloaded to mean "last chunk".
-- Retransmission is implicit and free: both screens show their QR
-  *continuously*, so a missed frame just gets read again on the next camera
-  frame. That's a nice property of a visual channel and worth keeping.
-- No header/metadata: filename, MIME type, total size and checksum are not
-  transmitted.
-- A laptop is in one of three modes (`:receive`, `:send`, `:file-available`). The
-  same camera callback (`receive-new-qr`) dispatches on mode to handle either
-  chunks or ACKs.
+*Selective-repeat ARQ over a channel that repeats itself for free.* Each screen
+keeps showing its codes until they're replaced. So a missed camera frame just
+gets read again, and no retransmission timers are needed.
 
-### State (`status` atom)
+```
+common header  [ver u8][type u8][tid u16][seq u32]
+META  (seq 0)  JSON {n name, t mime, s size, h sha256}
+DATA  (seq≥1)  [offset u32][base-delta u8] payload
+ACK            [next u32][bitmap u32]
+```
 
-`:mode`, `:n` (current seq#, used by *both* roles with different meanings),
-`:qrtext` (bytes currently shown as QR, also both roles),
-`:uploadeable-content` (lazy seq of promises of remaining chunks),
-`:downloaded-content`, `:download-link-href`, `:device`, `:log`.
+- `tid` is a random transfer id. A new one resets the receiver.
+- ACK `next` is the lowest seq the receiver hasn't seen, and the bitmap
+  covers the next 32 seqs. The sender never runs more than 32 seqs ahead of
+  its lowest unacked frame.
+- Data is placed by byte **offset**, and completion means the received ranges
+  cover the whole file. That lets the sender **re-split** big unacked frames into
+  smaller ones when the link stalls. `base-delta` tells the receiver which old
+  seqs to stop waiting for.
+- **Adaptation:** a ladder of levels from 1 code × 48 B to 9 codes × 768 B. A
+  streak of quick acks climbs a level. 3.5 s without progress drops one level
+  and re-splits. Every stall at a level doubles the streak needed to try that
+  level again (backoff).
 
----
+Everything in `app.protocol` is pure (time is passed in), so the tests run whole
+transfers over simulated lossy, duplicating and reordering channels.
 
-## Known bugs
+### Measured
 
-The app compiles without warnings, but the transfer cannot work end-to-end.
-In rough order of severity (line numbers refer to `src/app/main.cljs`):
+Loopback in headless Chrome on a laptop. These are upper bounds, because a real webcam is
+worse than `?loopback=hard`:
 
-1. **Wrong bytes read from QR codes** (`receive-new-ack`, `receive-new-chunk`,
-   L153, L163-165). ZXing's `result.rawBytes` holds the *raw QR codewords*
-   (4-bit mode indicator + length field + data + padding), not the decoded
-   payload. So `(first rawBytes)` is not the seq#, and the payload is shifted by
-   4 bits. Use the `ResultMetadataType.BYTE_SEGMENTS` metadata
-   (`(.get (.getResultMetadata res) zx/ResultMetadataType.BYTE_SEGMENTS)`)
-   which gives the decoded byte arrays.
-2. **ACK never advances the sender** (L156-158): `(when … advance-qr)` returns the
-   function instead of calling it, so it should be `(advance-qr)`.
-3. **Receiver crashes on every chunk** (L176): `(update :qrtext chunk-n)` calls
-   a number as a function. It should be `assoc`.
-4. **Receiver has no duplicate detection** (L161-180). The camera decodes the same
-   QR many times per second, and every read is appended and bumps `:n`. It
-   must only accept `chunk-n == expected` and ignore repeats.
-5. **Downloaded file is garbage** (L165, L210): payloads are stored as
-   ClojureScript seqs (`rest` of a typed array) and passed straight to `Blob`,
-   which stringifies them. Keep them as `Uint8Array` (`.subarray 1`).
-6. **ACK QR never renders correctly**: `qrzone` ignores its argument and always
-   renders `(:qrtext @status)`. On the receiver that's `nil` at startup (qrcode
-   throws), or a number (byte mode needs bytes or a string).
-7. **Final ACK never shown / sender never finishes**: the receiver switches to
-   `:file-available` on the last chunk, which hides the ACK zone. The sender's
-   `:n` is never `0`, so it can't match an ACK for the "last chunk" marker anyway.
-8. **Off-by-one in `-plan-slices`** (L105): when the file size is an exact
-   multiple of 999 the last chunk is dropped (`>` should be `>=`). An empty file
-   produces no chunks, and `(.then (first chunk-arrays) …)` throws.
-9. **Single-chunk files** have seq `0` as the first chunk, so the `(= 1 chunk-n)`
-   init branch never runs and `:downloaded-content` is never initialized.
-10. **Filename/MIME lost**: receiver hard-codes `"out.txt"`/`text/plain` (the
-    filename isn't even used; the link has `:download true`).
-11. **Hot reload starts another camera reader** each time (`reload!` →
-    `start-listening`) and never stops the previous one.
-12. **Device selection race** (L190-193): `getVideoInputDevices` is async, but
-    `decodeFromInputVideoDeviceContinuously` is called immediately with
-    `(:device @status)` = `nil`. It works by accident (nil means default camera).
-13. **Download link visibility hack** (L84-86): `{:style nil, nil "display:hidden;"}`.
-    The `(comment)` forms evaluate to `nil`, and `display: hidden` isn't valid CSS
-    anyway. The link is always visible.
-14. **Performance killers in the UI**: `logzone` `pprint`s the *entire* state
-    (including 1000-byte arrays and the seq of pending chunks) on every render.
-    The log grows unbounded with one entry per camera decode.
-15. `parse-file` reads the whole file with `.arrayBuffer` and then ignores the
-    result. Slicing is done on the `Blob` instead.
-16. "A file of size … is ready" message never shows the size.
-17. Docstrings are placed *after* the arg vector in `dropzone`, `next-n` and
-    `-plan-slices`, so they're no-op body expressions, not docstrings.
-18. QR density: 1000 bytes at the default EC level M needs roughly QR version 28
-    (129×129 modules). That's very hard for a laptop webcam reading another
-    screen. Start much smaller (≈100-300 bytes) and adapt.
+| mode | file | time |
+|---|---|---|
+| `?loopback` (pixel-perfect copy) | 20 KB | ~0.8 s (≈25 KB/s, 9 codes × 768 B) |
+| `?loopback=hard` (640 px, blurred) | 60 KB | ~13 s (≈4.5 KB/s, settles at 4–6 codes × 384 B) |
 
-## ClojureScript / tooling notes (obsolete or suboptimal)
-
-- **`reagent.dom/render`** is the legacy React root API. It's deprecated in React 18
-  and removed in React 19. Upgrade to Reagent ≥ 1.2 and use
-  `reagent.dom.client/create-root` + `render`. Alternatively, for a UI this
-  small, consider dropping React entirely (e.g.
-  [Replicant](https://github.com/cjohansen/replicant) or plain DOM). The QR
-  canvas and video element are imperative anyway.
-- **`qrzone` uses `js/document.getElementById`** inside a form-3 component; use a
-  `:ref` callback instead. Hard-coded ids (`#qrcode`, `#preview`) make it
-  impossible to have two instances.
-- **`@zxing/library` browser classes are deprecated** ("Moving to
-  `@zxing/browser`"), including `getVideoInputDevices` and
-  `decodeFromInputVideoDeviceContinuously`. Options: `@zxing/browser`
-  (`BrowserQRCodeReader.decodeFromVideoDevice`, returns controls with `.stop()`),
-  the native `BarcodeDetector` API where available (Chrome/Edge/Android; not
-  Firefox or desktop Safari), or a faster wasm decoder (e.g. `zxing-wasm`). The
-  decoder speed is the throughput bottleneck.
-- **shadow-cljs isn't a project dependency.** It runs from a global Homebrew
-  install (warning on every build). Add `shadow-cljs` to `devDependencies` and
-  use `npx shadow-cljs`. The current global version is old (Closure
-  v20220803).
-- **npm requires**: prefer string requires (`["qrcode" :as qr]`) for npm
-  packages. `(. qr toCanvas …)` → `(qr/toCanvas …)` style interop is cleaner.
-- **Mixed promise/lazy-seq plumbing** in `parse-file`/`advance-qr`: a lazy seq of
-  promises stored in an atom. It's simpler to precompute a vector of
-  `Uint8Array` chunks (`(.subarray buf s e)` of one `ArrayBuffer`) and index into
-  it with the seq#. Promesa or core.async aren't needed at this size.
-- **One flat atom shared by both roles** (`:n`, `:qrtext` mean different things
-  for sender and receiver). Split into `:sender`/`:receiver` sub-maps, or a small
-  explicit state machine, and keep the protocol pure (`state + event → state +
-  effects`) so it can be unit-tested without cameras.
-- **`main!` feature check** for `FileReader`/`FileList` is obsolete; every
-  browser has them. Check for `navigator.mediaDevices.getUserMedia` instead.
-- **Release/deploy**: `docs/` holds a committed dev build. Add a separate
-  release config (or clean `docs/` before release) so `cljs-runtime/`,
-  devtools and source maps aren't shipped. Consider a GitHub Action that runs
-  `shadow-cljs release app` instead of committing build output.
-- **`deps.edn` instead of npm?** It's not needed. shadow-cljs can read
-  `deps.edn` (`:deps true`) for Clojure deps, but the JS libs still come from npm.
-  Only worth it if more CLJ deps are added.
-- Comments and log messages mix Spanish and English. Unify.
+Decoding a 1280×720 image with 9 codes takes about 10 ms in zxing-wasm. The bottleneck
+will be the camera (focus, exposure, motion blur, frame rate), not the decoder.
 
 ---
 
-## TODO / roadmap
+## Status of the bugs found in the original code
 
-### 1. Make it work (minimum viable transfer)
-- [ ] Tooling: shadow-cljs as dev dependency, Reagent ≥ 1.2 + `create-root`,
-      clean release build into `docs/`.
-- [ ] Fix bugs 1-13 above, mostly by rewriting the protocol:
-  - [ ] Header per frame, e.g. `[version][type][seq u16][flags]` + payload.
-  - [ ] Frame 0 = metadata: filename, MIME, total size, chunk size, chunk count,
-        checksum (CRC32 or SHA-256 via `crypto.subtle`).
-  - [ ] Explicit `FIN`/`last` flag instead of overloading seq 0. Receiver
-        keeps showing the final ACK so the sender can finish.
-  - [ ] Receiver accepts only the expected seq#, ignores duplicates, verifies
-        the checksum at the end.
-- [ ] Pure, unit-tested protocol namespace (`app.protocol`) separate from
-      UI and camera (`app.channel.qr`).
-- [ ] **Loopback/test mode**: one browser encodes to a canvas and decodes the
-      same canvas (no camera), so the full pipeline can be tested on one machine
-      and in CI. Real two-laptop testing still needs a human.
+All 18 issues found in the 2022 code are fixed by the rewrite:
 
-### 2. Performance
-- [ ] Smaller default chunk size, EC level L, big centered full-screen QR.
-- [ ] Live throughput meter (bytes/s, frames/s, % done, ETA).
-- [ ] Adapt chunk size dynamically (grow while decodes succeed, shrink on stalls).
-- [ ] Faster decoder (BarcodeDetector / wasm). Decode via `requestVideoFrameCallback`.
-- [ ] Optional: sliding window or no-ACK broadcast with fountain codes (LT/Raptor,
-      as in TXQR), where the receiver just watches an animated QR loop. This loses the
-      charming bidirectional handshake, so maybe offer it as a mode.
+| Original bug | Fixed by |
+|---|---|
+| Read ZXing `rawBytes` (undecoded codewords) as payload | zxing-wasm `.bytes` (decoded payload) |
+| ACK returned `advance-qr` instead of calling it | new sender state machine |
+| `(update :qrtext chunk-n)` crashed the receiver | rewrite |
+| No duplicate detection, every camera frame appended | seq tracking + offset placement |
+| Downloaded file was stringified CLJS seqs | Uint8Array end to end |
+| ACK QR rendered `nil`/a number | ACK frame encoder |
+| Final ACK hidden, sender never finished | receiver keeps showing its ACK until *Done* |
+| Last chunk lost when size was a multiple of 999; empty file crashed | offset/coverage, tested with 0, 1, n×chunk, … |
+| Single-chunk files never initialized | same |
+| Filename/MIME lost | META frame + SHA-256 check |
+| Each hot reload started another camera reader | unmount on `:before-load` stops loops and streams |
+| Device selection race | camera picker; device list read after permission |
+| `display:hidden` download link hack | proper UI states |
+| `pprint` of the whole state on every render, unbounded log | debug panel on demand, 50-line log |
+| Whole file read then ignored | single `arrayBuffer`, subarray chunks |
+| "A file of size … is ready" without the size | progress, speed, ETA |
+| Misplaced docstrings | rewrite |
+| 1000-byte dense QR codes | adaptive levels starting at 1 × 256 B |
 
-### 3. UX / polish
-- [ ] Minimal, clean UI: one screen, "Drop a file" ↔ "Waiting for a file…",
-      big code, progress, download button with original filename.
-- [ ] File picker button (mobile / no drag-and-drop), camera selector,
-      mirror-free preview, handle permission denied.
-- [ ] Hide debug state/log behind a toggle.
-- [ ] Cross-browser check (Chrome, Firefox, Safari; iOS needs `playsinline`).
+## Tooling notes
+
+Done in this revival:
+- shadow-cljs is a project devDependency (it used to be a global Homebrew install).
+  `package-lock.json` is committed.
+- Reagent 1.1/`reagent.dom/render` (legacy, removed in React 19) → Reagent 2 +
+  `create-root`.
+- Deprecated `@zxing/library` browser API → `zxing-wasm`.
+- String requires for npm packages. Callback refs instead of `getElementById`.
+  No hard-coded ids, so two nodes can live in one page.
+- Dev output goes to `target/`, and only `npm run release` writes `docs/`.
+- `deps.edn` isn't needed: shadow-cljs manages the one Clojure dep, and JS deps come
+  from npm.
+
+Remaining notes:
+- Git warns that LF will be replaced by CRLF because `core.autocrlf=true`
+  is set globally. On macOS you probably want `git config core.autocrlf input`.
+
+## Roadmap
+
+### 1. Make it work ✅
+- [x] Tooling modernized, clean release build
+- [x] Framed protocol with metadata, checksum, transfer id
+- [x] Pure, unit-tested protocol namespace; channel and camera separated
+- [x] Loopback mode for testing without cameras (also verified in Firefox)
+- [ ] **Real two-laptop test**, which needs humans and two webcams. Tune the
+      `ladder`, `stall-ms` and `fast-ack-ms` in `app.protocol` from what you see.
+
+### 2. Performance ✅ (first pass)
+- [x] Several QR codes per screen + sliding window (selective repeat)
+- [x] Adaptive tile count and chunk size with backoff
+- [x] Live throughput, ETA, scans/s and decode time (debug panel)
+- [x] Fast wasm decoder
+- [ ] Decode in a Web Worker (keeps the UI smooth on slow machines)
+- [ ] `requestVideoFrameCallback` instead of `requestAnimationFrame`, so the same
+      camera frame is never decoded twice
+- [ ] Scan only the region where codes were last found
+- [ ] Optional no-ACK broadcast mode with fountain codes (LT/Raptor, like
+      TXQR). Loses the charming handshake, but needs only one camera.
+
+### 3. UX ✅
+- [x] One full-viewport screen: idle → sending / receiving → done
+- [x] Drag & drop and file picker; camera picker remembered in localStorage
+- [x] Permission / no camera / insecure context messages; `playsinline`
+- [x] Download with original name, auto-download, checksum badge
+- [x] Debug panel behind `d`
+- [ ] Safari / iOS not tested yet
 
 ### 4. Alternative channels (the fun part)
-Make the channel pluggable (`encode: bytes → render`, `decode: frame → bytes?`)
-so the protocol is shared.
-- [ ] **Sound**: FSK/OFDM audio modem through speaker → microphone (see
-      [ggwave](https://github.com/ggerganov/ggwave), which has a JS/wasm build, or
-      quiet-js). It could also be hybrid: data by screen, ACKs by chirps, which sounds
-      great and frees the receiver's screen.
-- [ ] **Sci-fi visuals**: a custom 2D code rendered as something "Hollywood". Some
-      ideas: concentric rotating glyph rings (Arrival-style logograms), a colored
-      hex/cell grid (multi-color codes like JAB Code carry ~3× more bits per cell),
-      a "matrix rain" whose columns encode bits, or a pulsing radial waveform. They
-      need a custom decoder (locate finder marks, sample cells, Reed-Solomon,
-      which is doable on `<canvas>` with `getImageData`).
-- [ ] **Screen brightness/colour flicker** (whole-screen light modulation), the
-      slowest and most hypnotic option.
-- [ ] Optional retro "terminal" sound effects / UI for each frame sent/received.
+A channel is a map `{:name :draw! :decode}` (see `app.channel.qr`), so the
+protocol, adaptation and UI are shared. Ideas:
+- **Sound:** FSK/OFDM modem through speaker → microphone (see
+  [ggwave](https://github.com/ggerganov/ggwave), which has a wasm build). Could be hybrid:
+  data by screen, ACKs by chirps.
+- **Sci-fi visuals:** a custom 2D code that looks "Hollywood". Some ideas: rotating
+  glyph rings, a coloured hex grid (multi-colour codes carry ~3× more bits per cell),
+  matrix rain whose columns encode bits. These need a custom detector/sampler
+  plus Reed-Solomon.
+- **Whole-screen brightness/colour flicker:** the slowest and most hypnotic option.
