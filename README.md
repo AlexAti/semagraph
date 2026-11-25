@@ -26,8 +26,10 @@ carry (*auto*), or you can pick a level by hand with − / +.
 Press **d** for the debug panel.
 
 No second laptop? Open **`?loopback`**: two nodes side by side, each one
-"filming" the other's canvas. **`?loopback=hard`** blurs, shrinks and washes out
-that copy, to roughly mimic a webcam pointed at a screen.
+"filming" the other's canvas. **`?loopback=cam`** fakes a webcam (30 fps,
+150 ms latency, 960 px, soft, exposures that blend consecutive screens) and
+**`?loopback=hard`** a worse one (640 px, blurrier). Add `&level=N&hold=MS` to
+pin the sender instead of letting it adapt (handy for benchmarks).
 
 ## How to develop
 
@@ -83,42 +85,55 @@ self-hosted next to `index.html` instead of loaded from a CDN.
 
 ### Protocol (`app.protocol`)
 
-*Selective-repeat ARQ over a channel that repeats itself for free.* Each screen
-keeps showing its codes until they're replaced. So a missed camera frame just
-gets read again, and no retransmission timers are needed.
+*Selective-repeat ARQ with a carousel.* The sender's tiles rotate: each frame
+stays on screen for `hold` ms, then the tile moves on **without waiting for an
+ack**, so throughput is bounded by how fast the camera reads codes, not by the
+round trip between the laptops. The receiver keeps showing one ACK listing
+everything it has seen; frames whose ack is overdue (1.5 × measured RTT) come
+back on screen.
 
 ```
 common header  [ver u8][type u8][tid u16][seq u32]
 META  (seq 0)  JSON {n name, t mime, s size, h sha256}
 DATA  (seq≥1)  [offset u32][base-delta u8] payload
-ACK            [next u32][bitmap u32]
+ACK            [next u32] bitmap (0..31 bytes, trailing zeros trimmed)
 ```
 
 - `tid` is a random transfer id. A new one resets the receiver.
 - ACK `next` is the lowest seq the receiver hasn't seen, and the bitmap
-  covers the next 32 seqs. The sender never runs more than 32 seqs ahead of
-  its lowest unacked frame.
+  covers the next 248 seqs. In-flight frames are capped by that window and by
+  what one round trip can use.
 - Data is placed by byte **offset**, and completion means the received ranges
   cover the whole file. That lets the sender **re-split** big unacked frames into
   smaller ones when the link stalls. `base-delta` tells the receiver which old
   seqs to stop waiting for.
-- **Adaptation:** a ladder of levels from 1 code × 48 B to 9 codes × 768 B. A
-  streak of quick acks climbs a level. 3.5 s without progress drops one level
-  and re-splits. Every stall at a level doubles the streak needed to try that
-  level again (backoff).
+- **Adaptation**, two knobs:
+  - *density*: a ladder of levels from 1 code × 48 B to 9 codes × 768 B. A
+    screenful of frames read on their first showing probes one level up; a
+    probe that gets no ack within about one round trip reverts. A failed
+    level becomes a **ceiling** for it and everything denser, with exponential
+    backoff. A few round trips without progress drop a level and re-split.
+  - *hold*: perturb and observe on goodput (bytes acked per second), once a
+    second, between 60 and 1500 ms.
 
 Everything in `app.protocol` is pure (time is passed in), so the tests run whole
 transfers over simulated lossy, duplicating and reordering channels.
 
 ### Measured
 
-Loopback in headless Chrome on a laptop. These are upper bounds, because a real webcam is
-worse than `?loopback=hard`:
+100 KB, loopback in headless Chrome on a laptop. A real webcam will differ, so
+treat these as relative numbers:
 
-| mode | file | time |
-|---|---|---|
-| `?loopback` (pixel-perfect copy) | 20 KB | ~0.8 s (≈25 KB/s, 9 codes × 768 B) |
-| `?loopback=hard` (640 px, blurred) | 60 KB | ~13 s (≈4.5 KB/s, settles at 4–6 codes × 384 B) |
+| mode | original stop-and-wait | now | best fixed setting |
+|---|---|---|---|
+| `?loopback` (pixel-perfect) | 1.9 s | 1.3 s | |
+| `?loopback=cam` | 11.5 s | ~5.3 s | 2.4 s (9 × 768 B, 100 ms) |
+| `?loopback=hard` | 40.5 s | ~10.2 s | 7.3 s (4 × 384 B, 60 ms) |
+
+The gap to the best fixed setting is the price of not knowing the link in
+advance: climbing one level at a time and probing the level above. Doubling
+jumps (TCP slow start) gave ~4.0 s / ~13.3 s, better on good links but worse on
+poor ones, so the sender climbs one level at a time.
 
 Decoding a 1280×720 image with 9 codes takes about 10 ms in zxing-wasm. The bottleneck
 will be the camera (focus, exposure, motion blur, frame rate), not the decoder.
@@ -176,16 +191,20 @@ Remaining notes:
 - [x] Pure, unit-tested protocol namespace; channel and camera separated
 - [x] Loopback mode for testing without cameras (also verified in Firefox)
 - [ ] **Real two-laptop test**, which needs humans and two webcams. Tune the
-      `ladder`, `stall-ms` and `fast-ack-ms` in `app.protocol` from what you see.
+      `ladder` and `hold-ms` in `app.protocol` from what you see.
 
 ### 2. Performance ✅ (first pass)
 - [x] Several QR codes per screen + sliding window (selective repeat)
-- [x] Adaptive tile count and chunk size with backoff
+- [x] Carousel: rotate codes without waiting for acks (2× in `cam` mode)
+- [x] Adaptive density (probes + ceiling) and hold time (goodput)
+- [x] Webcam simulation (`?loopback=cam|hard`) and fixed-setting benchmarks
+- [x] QR matrices cached, only changed tiles repainted
 - [x] Live throughput, ETA, scans/s and decode time (debug panel)
 - [x] Fast wasm decoder
 - [ ] Decode in a Web Worker (keeps the UI smooth on slow machines)
-- [ ] `requestVideoFrameCallback` instead of `requestAnimationFrame`, so the same
-      camera frame is never decoded twice
+- [x] Never decode the same camera frame twice
+- [ ] Receiver reports camera pixels per module in its ACK, so the sender
+      knows its density ceiling without probing
 - [ ] Scan only the region where codes were last found
 - [ ] Optional no-ACK broadcast mode with fountain codes (LT/Raptor, like
       TXQR). Loses the charming handshake, but needs only one camera.
