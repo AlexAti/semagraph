@@ -17,7 +17,7 @@
         (/ (unsigned-bit-shift-right (bit-xor t (unsigned-bit-shift-right t 14)) 0)
            4294967296)))))
 
-(defn- random-bytes [n seed]
+(defn random-bytes [n seed]
   (let [r (rng seed)
         a (js/Uint8Array. n)]
     (dotimes [i n] (aset a i (js/Math.floor (* 256 (r)))))
@@ -30,7 +30,7 @@
 (def meta-for (fn [data] {:name "file.bin" :mime "application/octet-stream"
                           :size (.-length data) :sha256 "x"}))
 
-(defn- simulate
+(defn simulate
   "Runs a full transfer over a lossy, duplicating, reordering 'channel'.
   Each step the receiver sees a random subset of the sender's tiles and the
   sender sees the receiver's ACK with some probability.
@@ -81,8 +81,8 @@
       (is (= 10 (:base f)))
       (is (= 123456 (:offset f)))
       (is (bytes= payload (:bytes f)))))
-  (testing "ACK with high bits set"
-    (let [f (p/decode-frame (p/encode-ack 1 99 (bit-or 1 (bit-shift-left 1 31))))]
+  (testing "ACK bitmap"
+    (let [f (p/decode-frame (p/encode-ack 1 99 #{100 131 340 400}))]
       (is (= :ack (:type f)))
       (is (= 99 (:next f)))
       (is (p/acked? f 98))
@@ -90,12 +90,17 @@
       (is (p/acked? f 100))
       (is (not (p/acked? f 101)))
       (is (p/acked? f 131))
-      (is (not (p/acked? f 132)))))
+      (is (not (p/acked? f 132)))
+      (is (p/acked? f 340) "last seq inside the window")
+      (is (not (p/acked? f 400)) "beyond the window")))
+  (testing "quiet ACK is trimmed to the header"
+    (is (= p/ack-header-size (.-length (p/encode-ack 1 5 #{}))))
+    (is (= (+ p/ack-header-size 1) (.-length (p/encode-ack 1 5 #{7})))))
   (testing "garbage is rejected"
     (is (nil? (p/decode-frame nil)))
     (is (nil? (p/decode-frame (js/Uint8Array. #js [1 2 3]))))
     (is (nil? (p/decode-frame (js/Uint8Array. #js [9 2 0 0 0 0 0 1 0 0 0 0 0]))))
-    (is (nil? (p/decode-frame (js/Uint8Array. #js [1 3 0 0 0 0 0 1]))))
+    (is (nil? (p/decode-frame (js/Uint8Array. #js [2 3 0 0 0 0 0 1]))))
     (is (nil? (p/decode-frame (.encode (js/TextEncoder.) "http://example.com"))))))
 
 ;; ---------------------------------------------------------------------------
@@ -173,9 +178,53 @@
         base (p/streak-to-climb s)
         ;; get one ack so the sender knows a receiver exists, then stall
         s (p/sender-ack s {:type :ack :tid 1 :next 1 :bitmap 0} 10)
-        s (p/sender-tick s (+ 20 p/stall-ms))]
+        s (p/sender-tick s (+ 20 (p/stall-ms s)))]
     (is (= 3 (:level s)) "stalled level 4 → dropped to 3")
     (is (= {4 1} (:failures s)))
-    (is (= (* 2 (* 3 (:tiles (p/level-config 3)))) (p/streak-to-climb s))
+    (is (= (* 2 (max 2 (:tiles (p/level-config 3)))) (p/streak-to-climb s))
         "climbing back to 4 needs a doubled streak")
     (is (pos? base))))
+
+(deftest carousel
+  (let [data (random-bytes 2000 4)
+        s0 (p/new-sender {:tid 1 :meta (meta-for data) :data data :now 0
+                          :level 3 :auto? false :hold 100})
+        seq-at (fn [s] (:seq (first (:slots s))))
+        ;; no acks at all: the single tile still moves on every `hold` ms
+        states (reductions (fn [s t] (p/sender-tick s t)) s0 (range 0 2000 20))
+        shown (distinct (map seq-at states))]
+    (testing "frames rotate without waiting for acks"
+      (is (> (count shown) 5))
+      (is (= [0 1 2 3] (take 4 shown))))
+    (testing "unacked frames come back once their ack is overdue"
+      (is (some #(> (get-in % [:inflight 0 :shows]) 1) states)))
+    (testing "an ack frees frames for good"
+      (let [s (last states)
+            s (p/sender-ack s (p/decode-frame (p/encode-ack 1 3 #{})) 2000)]
+        (is (not-any? #(contains? (:inflight s) %) [0 1 2]))))))
+
+(deftest level-probe
+  (let [data (random-bytes 50000 2)
+        s (p/new-sender {:tid 1 :meta (meta-for data) :data data :now 0 :level 3 :hold 100})
+        ;; ack everything shown so far, quickly, until the sender probes up
+        climb (fn [s now]
+                (let [shown (keep :seq (:slots s))
+                      next (inc (apply max 0 shown))]
+                  (p/sender-tick (p/sender-ack s (p/decode-frame (p/encode-ack 1 next #{})) now)
+                                 (+ now 10))))
+        s (reduce climb s (range 50 2000 50))]
+    (testing "climbs past the start level, with a probe in progress or done"
+      (is (> (:level s) 3)))
+    (testing "a probe nobody acks is reverted and counted as a failure"
+      (let [fresh (p/new-sender {:tid 1 :meta (meta-for data) :data data :now 0
+                                 :level 3 :hold 100})
+            probing (-> fresh
+                        (assoc :streak 1000)
+                        (p/sender-ack (p/decode-frame (p/encode-ack 1 1 #{})) 50))
+            level (:level probing)
+            failed (p/sender-tick probing (+ 50 (p/probe-ms probing) 1))]
+        (is (= 4 level))
+        (is (:probe probing))
+        (is (= (dec level) (:level failed)))
+        (is (= 1 (get-in failed [:failures level])))
+        (is (nil? (:probe failed)))))))

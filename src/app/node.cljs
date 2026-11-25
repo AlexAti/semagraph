@@ -72,9 +72,10 @@
                                 (swap! node assoc
                                        :role :sending
                                        :error nil
-                                       :sender (p/new-sender {:tid (random-tid) :meta meta
-                                                              :data data :now (now)
-                                                              :level level}))
+                                       :sender (p/new-sender (merge {:tid (random-tid) :meta meta
+                                                                     :data data :now (now)
+                                                                     :level level}
+                                                                    (:sender-opts @node))))
                                 (log! node (str "Sending " (:name meta))))))))))
       (.catch (fn [e]
                 (swap! node assoc :error (str "Could not read the file: " e))))))
@@ -179,21 +180,25 @@
                           tiles " codes × " chunk " B")))))))
 
 (defn tick!
-  "Periodic: stall detection and scan-rate stats."
+  "Called every few tens of ms: turns the sender's carousel, detects stalls
+  and updates the scan-rate stats. Leaves the atom alone (no re-render) when
+  nothing changed."
   [node]
   (let [t (now)
-        level-before (get-in @node [:sender :level])]
-    (swap! node
-           (fn [n]
-             (let [{:keys [scans last-stats-at last-scans]} (:stats n)
-                   dt (- t last-stats-at)]
-               (cond-> n
-                 (= :sending (:role n)) (update :sender p/sender-tick t)
-                 (>= dt 1000) (update :stats assoc
-                                      :scans-per-s (/ (* 1000 (- scans (or last-scans 0))) dt)
-                                      :last-scans scans
-                                      :last-stats-at t)))))
-    (let [level-after (get-in @node [:sender :level])]
+        before @node
+        after (let [n before
+                    {:keys [scans last-stats-at last-scans]} (:stats n)
+                    dt (- t last-stats-at)]
+                (cond-> n
+                  (= :sending (:role n)) (update :sender p/sender-tick t)
+                  (>= dt 1000) (update :stats assoc
+                                       :scans-per-s (/ (* 1000 (- scans (or last-scans 0))) dt)
+                                       :last-scans scans
+                                       :last-stats-at t)))]
+    (when-not (identical? before after)
+      (reset! node after))
+    (let [level-before (get-in before [:sender :level])
+          level-after (get-in after [:sender :level])]
       (when (and level-after (not= level-before level-after))
         (log! node (str "Link stalled, level " level-after))))))
 

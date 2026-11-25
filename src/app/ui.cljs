@@ -119,7 +119,9 @@
         (str "tid " (:tid sender) " · level " (:level sender)
              " · next-seq " (:next-seq sender)
              " · in flight " (count (:inflight sender))
-             " · slots " (pr-str (:slots sender))
+             " · hold " (:hold sender) " ms · srtt " (js/Math.round (:srtt sender))
+             " ms · first-read " (.toFixed (:first-ok sender) 2)
+             " · slots " (pr-str (mapv :seq (:slots sender)))
              " · pending " (count (:pending sender))
              " · streak " (:streak sender))])
      (when receiver
