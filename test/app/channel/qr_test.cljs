@@ -81,3 +81,16 @@
         (.then #(is (zero? (.-length %))))
         (.catch #(is false (str %)))
         (.finally done))))
+
+(defn- mirror [^js img]
+  (let [w (.-width img), h (.-height img), d (.-data img), out (js/Uint8ClampedArray. (.-length d))]
+    (dotimes [y h] (dotimes [x w] (dotimes [c 4] (aset out (+ c (* 4 (+ (* y w) x))) (aget d (+ c (* 4 (+ (* y w) (- w 1 x)))))))))
+    #js {:width w :height h :data out}))
+
+(deftest mirrored-camera-picture-decodes
+  (async done
+    (let [frames [(p/encode-ack 7 3 #{5 9})]]
+      (-> (qr/decode (mirror (render-image frames 320 240)))
+          (.then #(is (same-set? frames %) "zxing reads mirrored codes by itself"))
+          (.catch #(is false (str %)))
+          (.finally done)))))
