@@ -185,7 +185,9 @@
   (reset! ticker (js/setInterval #(doseq [n (nodes)] (node/tick! n)) 20)))
 
 (defn main! []
-  (qr/init! {:wasm-url "zxing_reader.wasm"})
+  (.catch (qr/init! {:wasm-url "zxing_reader.wasm"})
+          #(doseq [n (nodes)]
+             (swap! n assoc :error "Couldn't load the QR decoder. Reload the page to try again.")))
   (when loopback?
     (doseq [n (nodes)] (swap! n assoc :auto-download? false)))
   ;; ?level=N&hold=MS pins the sender (for benchmarking); otherwise it adapts
