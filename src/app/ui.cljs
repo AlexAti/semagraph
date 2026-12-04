@@ -188,10 +188,13 @@
           [progress-bar prog]
           [:div.row
            [:span "Receiving " [:b (get-in receiver [:meta :name])] " "]
-           [progress-line prog]]]
+           [progress-line prog]
+           [:span.spacer]
+           [:button {:on-click #(node/reset-receiver! node)} "Cancel"]]]
 
          :else
-         [:div.row [:span.muted "Incoming transfer…"]])
+         [:div.row [:span.muted "Incoming transfer…"] [:span.spacer]
+          [:button {:on-click #(node/reset-receiver! node)} "Cancel"]])
 
        nil)]))
 

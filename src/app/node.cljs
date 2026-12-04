@@ -131,7 +131,8 @@
 
 (defn reset-receiver! [node]
   (revoke-download! node)
-  (swap! node assoc :role :idle :receiver nil))
+  ;; ignore the codes of that transfer, which the sender may still be showing
+  (swap! node #(assoc % :role :idle :receiver nil :ignore-tid (get-in % [:receiver :tid]))))
 
 ;; ---------------------------------------------------------------------------
 ;; Events
@@ -156,8 +157,8 @@
                            (update n :sender p/sender-ack f t)
                            n)
                     (:meta :data)
-                    (if (= :sending (:role n))
-                      n ; both screens are sending: ignore the other side
+                    (if (or (= :sending (:role n)) (= (:tid f) (:ignore-tid n)))
+                      n ; both screens are sending, or a cancelled transfer
                       (-> n
                           (assoc :role :receiving)
                           (update :receiver #(p/receiver-frame (or % (p/new-receiver nil t)) f t))))
