@@ -136,19 +136,29 @@
                 (do (swap! queue pop) (recur img))
                 found))))))))
 
+(defn idle-delay
+  "ms to wait before the next scan, given how long no code has been seen:
+  full speed during a transfer, ~4 scans/s when there is nothing to read."
+  [quiet-ms]
+  (if (< quiet-ms 3000) 0 250))
+
 (defn start-scanning!
   "Runs `decode` on images from `grab` as fast as the decoder allows (one
   decode in flight at a time, at most once per animation frame) and calls
-  `(on-result payloads decode-ms)`. Returns a stop function."
+  `(on-result payloads decode-ms)`. Slows down while no code is in sight.
+  Returns a stop function."
   [{:keys [grab decode on-result on-error]}]
   (let [running (atom true)
-        schedule #(js/requestAnimationFrame %)]
+        last-hit (atom (js/performance.now))
+        schedule (fn [f] (js/setTimeout #(js/requestAnimationFrame f)
+                                        (idle-delay (- (js/performance.now) @last-hit))))]
     (letfn [(step []
               (when @running
                 (if-let [img (try (grab) (catch :default e (on-error e) nil))]
                   (let [t0 (js/performance.now)]
                     (-> (decode img)
                         (.then (fn [payloads]
+                                 (when (pos? (.-length payloads)) (reset! last-hit (js/performance.now)))
                                  (when @running
                                    (on-result payloads (- (js/performance.now) t0)))))
                         (.catch (fn [e] (when on-error (on-error e))))
