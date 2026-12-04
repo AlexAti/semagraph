@@ -42,6 +42,19 @@
                (.setAttribute video "playsinline" "")
                (-> (.play video) (.then (fn [] stream)))))))
 
+(defn snapshot!
+  "Downloads the camera's current picture, full size, as a PNG (to replay a
+  failing decode offline)."
+  [^js video]
+  (let [c (js/document.createElement "canvas")]
+    (set! (.-width c) (.-videoWidth video))
+    (set! (.-height c) (.-videoHeight video))
+    (.drawImage (.getContext c "2d") video 0 0)
+    (doto (js/document.createElement "a")
+      (aset "href" (.toDataURL c "image/png"))
+      (aset "download" (str "semagraph-cam-" (js/Date.now) ".png"))
+      (.click))))
+
 (defn close! [^js stream]
   (when stream
     (doseq [^js t (.getTracks stream)] (.stop t))))

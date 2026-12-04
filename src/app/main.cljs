@@ -164,9 +164,11 @@
 (defonce ticker (atom nil))
 
 (defn- on-key [e]
-  (when (and (= "d" (.-key e))
-             (not (#{"INPUT" "SELECT" "TEXTAREA"} (.. e -target -tagName))))
-    (doseq [n (nodes)] (swap! n update :debug? not))))
+  (when-not (#{"INPUT" "SELECT" "TEXTAREA"} (.. e -target -tagName))
+    (case (.-key e)
+      "d" (doseq [n (nodes)] (swap! n update :debug? not))
+      "c" (some-> (js/document.querySelector ".camera video") camera/snapshot!)
+      nil)))
 
 (defn stop!
   "Called before hot reload: unmount so cameras and scan loops shut down."
