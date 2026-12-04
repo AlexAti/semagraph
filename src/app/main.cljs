@@ -51,7 +51,7 @@
    {:grab grab
     :decode (:decode channel)
     :on-result (fn [payloads ms] (node/on-scan! node payloads ms))
-    :on-error (fn [e] (js/console.warn "scan error" e))}))
+    :on-error (fn [e] (node/log! node (str "Scan error: " e)))}))
 
 (defn camera-view
   "Webcam preview (bottom corner) plus the scan loop feeding `node`."

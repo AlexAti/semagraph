@@ -70,6 +70,13 @@
 ;; ---------------------------------------------------------------------------
 ;; Scan loop
 
+;; Safari does not always advance `currentTime` on a live camera stream
+(defn new-picture?
+  "Is there a new camera picture, given the `[current-time at]` of the last
+  grab? A changed currentTime says so, else assume ~30 fps."
+  [[time at] current-time now]
+  (or (not= time current-time) (<= 33 (- now at))))
+
 (defn grabber
   "Returns a function that copies the current picture of `source` (a <video>
   or a <canvas>) into an offscreen canvas, downscaled to `max-width`, and
@@ -94,7 +101,7 @@
                         (set! (.-width prev) (.-width src))
                         (set! (.-height prev) (.-height src)))
                       (.drawImage prev-ctx src 0 0)))
-        last-video-time (atom -1)
+        last-video (atom [-1 0])
         last-capture (atom 0)
         queue (atom #queue [])
         capture! (fn [^js src]
@@ -102,8 +109,8 @@
                          sw (if video? (.-videoWidth src) (.-width src))
                          sh (if video? (.-videoHeight src) (.-height src))]
                      (when (and (pos? sw) (pos? sh)
-                                (or (not video?) (not= (.-currentTime src) @last-video-time)))
-                       (when video? (reset! last-video-time (.-currentTime src)))
+                                (or (not video?) (new-picture? @last-video (.-currentTime src) (js/performance.now))))
+                       (when video? (reset! last-video [(.-currentTime src) (js/performance.now)]))
                        (let [scale (min 1 (/ max-width sw))
                              w (js/Math.round (* sw scale))
                              h (js/Math.round (* sh scale))]
